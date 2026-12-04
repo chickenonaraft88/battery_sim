@@ -11,8 +11,8 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from custom_components.battery_sim import SimulatedBatteryHandle
-from custom_components.battery_sim.replay import (
+from custom_components.battery_sim_dev import SimulatedBatteryHandle
+from custom_components.battery_sim_dev.replay import (
     ReplayError,
     async_fetch_statistics,
     async_replay,

@@ -1,6 +1,6 @@
-"""Constants for the battery_sim component."""
+"""Constants for the battery_sim_dev component."""
 
-DOMAIN = "battery_sim"
+DOMAIN = "battery_sim_dev"
 
 BATTERY_TYPE = "battery"
 

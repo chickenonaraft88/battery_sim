@@ -8,7 +8,7 @@ set_battery_charge_state:
       required: true
       selector:
         device:
-          integration: battery_sim
+          integration: battery_sim_dev
     charge_state:
       name: battery_sim.set_battery_charge_state.fields.charge_state.name
       description: battery_sim.set_battery_charge_state.fields.charge_state.description
@@ -30,7 +30,7 @@ set_battery_cycles:
       required: true
       selector:
         device:
-          integration: battery_sim
+          integration: battery_sim_dev
     battery_cycles:
       name: battery_sim.set_battery_cycles.fields.battery_cycles.name
       description: battery_sim.set_battery_cycles.fields.battery_cycles.description
@@ -52,7 +52,7 @@ get_efficiency:
       required: true
       selector:
         device:
-          integration: battery_sim
+          integration: battery_sim_dev
     efficiency_type:
       name: battery_sim.get_efficiency.fields.efficiency_type.name
       description: battery_sim.get_efficiency.fields.efficiency_type.description
@@ -85,7 +85,7 @@ set_stored_energy_value:
       required: true
       selector:
         device:
-          integration: battery_sim
+          integration: battery_sim_dev
     stored_energy_value:
       name: battery_sim.set_stored_energy_value.fields.stored_energy_value.name
       description: battery_sim.set_stored_energy_value.fields.stored_energy_value.description
@@ -105,7 +105,7 @@ simulate_history:
       required: true
       selector:
         device:
-          integration: battery_sim
+          integration: battery_sim_dev
     start:
       name: battery_sim.simulate_history.fields.start.name
       description: battery_sim.simulate_history.fields.start.description

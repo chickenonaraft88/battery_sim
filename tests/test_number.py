@@ -4,7 +4,7 @@ import pytest
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT
 from homeassistant.core import State
 
-from custom_components.battery_sim.const import CONF_MINIMUM_USER_SELECTABLE_SOC
+from custom_components.battery_sim_dev.const import CONF_MINIMUM_USER_SELECTABLE_SOC
 
 from pytest_homeassistant_custom_component.common import (
     mock_restore_cache_with_extra_data,

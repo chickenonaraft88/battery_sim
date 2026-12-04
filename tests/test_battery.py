@@ -5,8 +5,8 @@ import pytest
 
 from homeassistant.core import Event
 
-from custom_components.battery_sim import SimulatedBatteryHandle
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev import SimulatedBatteryHandle
+from custom_components.battery_sim_dev.const import (
     ATTR_AVERAGE_ENERGY_VALUE,
     ATTR_ENERGY_BATTERY_IN,
     ATTR_ENERGY_BATTERY_OUT,
@@ -853,8 +853,8 @@ class TestLegacyConfig:
         assert GRID_EXPORT_SIM in handle._sensors
 
     def test_device_identifier_matching(self, hass, freezer):
-        from custom_components.battery_sim import SimulatedBatteryHandle
-        from custom_components.battery_sim.const import DOMAIN
+        from custom_components.battery_sim_dev import SimulatedBatteryHandle
+        from custom_components.battery_sim_dev.const import DOMAIN
 
         handle = SimulatedBatteryHandle(base_config(), hass, entry_id="entry-id-1")
         try:
@@ -913,7 +913,7 @@ class TestReplayParameters:
     def test_notify_false_suppresses_signal(self, make_handle, monkeypatch):
         sent = []
         monkeypatch.setattr(
-            "custom_components.battery_sim.dispatcher_send",
+            "custom_components.battery_sim_dev.dispatcher_send",
             lambda *args: sent.append(args),
         )
         handle = make_handle()

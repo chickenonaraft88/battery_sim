@@ -1,7 +1,7 @@
 """Tests for the battery_sim button platform."""
 import pytest
 
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev.const import (
     ATTR_ENERGY_SAVED,
     GRID_IMPORT_SIM,
 )

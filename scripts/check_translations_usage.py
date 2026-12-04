@@ -11,7 +11,7 @@ import sys
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-COMPONENT = ROOT / "custom_components" / "battery_sim"
+COMPONENT = ROOT / "custom_components" / "battery_sim_dev"
 TRANSLATIONS = COMPONENT / "translations"
 CONFIG_FLOW = COMPONENT / "config_flow.py"
 CONSTS = COMPONENT / "const.py"

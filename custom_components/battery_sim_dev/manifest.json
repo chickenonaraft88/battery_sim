@@ -1,6 +1,6 @@
 {
-  "domain": "battery_sim",
-  "name": "Home Battery Simulation",
+  "domain": "battery_sim_dev",
+  "name": "Home Battery Simulation (dev)",
   "codeowners": ["@hif2k1", "@dewi-ny-je"],
   "config_flow": true,
   "documentation": "https://github.com/hif2k1/battery_sim/",

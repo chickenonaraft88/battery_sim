@@ -4,7 +4,7 @@ from homeassistant.core import State
 
 from pytest_homeassistant_custom_component.common import mock_restore_cache
 
-from custom_components.battery_sim.const import PAUSE_BATTERY
+from custom_components.battery_sim_dev.const import PAUSE_BATTERY
 
 from .common import PAUSE_SWITCH_ID
 

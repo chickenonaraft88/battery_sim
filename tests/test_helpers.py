@@ -7,7 +7,7 @@ from homeassistant.const import CONF_NAME
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev.const import (
     BATTERY_STATE_OF_CHARGE,
     CONF_ENERGY_EXPORT_TARIFF,
     CONF_ENERGY_IMPORT_TARIFF,
@@ -36,7 +36,7 @@ from custom_components.battery_sim.const import (
     TARIFF_SENSOR,
     TARIFF_TYPE,
 )
-from custom_components.battery_sim.helpers import (
+from custom_components.battery_sim_dev.helpers import (
     battery_device_identifiers,
     device_display_name,
     expected_entity_unique_ids,

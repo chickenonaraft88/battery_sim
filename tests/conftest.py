@@ -3,8 +3,8 @@ import pytest
 
 from homeassistant.config_entries import ConfigEntryState
 
-from custom_components.battery_sim import SimulatedBatteryHandle
-from custom_components.battery_sim.const import DOMAIN
+from custom_components.battery_sim_dev import SimulatedBatteryHandle
+from custom_components.battery_sim_dev.const import DOMAIN
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 

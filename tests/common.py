@@ -4,7 +4,7 @@ from copy import deepcopy
 import homeassistant.util.dt as dt_util
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, CONF_NAME, UnitOfEnergy
 
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev.const import (
     CONF_BATTERY_CHARGE_EFFICIENCY,
     CONF_BATTERY_DISCHARGE_EFFICIENCY,
     CONF_BATTERY_MAX_CHARGE_RATE,

@@ -20,7 +20,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "custom_components" / "battery_sim" / "manifest.json"
+MANIFEST = ROOT / "custom_components" / "battery_sim_dev" / "manifest.json"
 
 # X.Y.Z with an optional suffix such as b1, -rc.1 or .b (dot-separated
 # alphanumeric parts, no empty parts).

@@ -3,7 +3,7 @@ from homeassistant.core import State
 
 from pytest_homeassistant_custom_component.common import mock_restore_cache
 
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev.const import (
     DEFAULT_MODE,
     DISCHARGE_ONLY,
     FORCE_DISCHARGE,

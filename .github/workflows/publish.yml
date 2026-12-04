@@ -14,7 +14,7 @@ on:
       - master
       - main
     paths:
-      - "custom_components/battery_sim/manifest.json"
+      - "custom_components/battery_sim_dev/manifest.json"
   workflow_dispatch:
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
       - name: Read version
         id: version
         run: |
-          version="$(python3 -c 'import json; print(json.load(open("custom_components/battery_sim/manifest.json"))["version"])')"
+          version="$(python3 -c 'import json; print(json.load(open("custom_components/battery_sim_dev/manifest.json"))["version"])')"
           version="$(python3 scripts/bump_version.py --normalize "$version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"

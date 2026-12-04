@@ -5,9 +5,9 @@ import pytest
 
 from homeassistant.helpers import device_registry as dr
 
-from custom_components.battery_sim import SimulatedBatteryHandle
-from custom_components.battery_sim.const import DOMAIN
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev import SimulatedBatteryHandle
+from custom_components.battery_sim_dev.const import DOMAIN
+from custom_components.battery_sim_dev.const import (
     CONF_BATTERY_CHARGE_EFFICIENCY,
     CONF_BATTERY_DISCHARGE_EFFICIENCY,
     CONF_BATTERY_MAX_CHARGE_RATE,
@@ -15,7 +15,7 @@ from custom_components.battery_sim.const import (
     CONF_END_OF_LIFE_DEGRADATION,
     CONF_MINIMUM_USER_SELECTABLE_SOC,
 )
-from custom_components.battery_sim.replay import (
+from custom_components.battery_sim_dev.replay import (
     OVERRIDABLE_OPTIONS,
     ReplayError,
     apply_overrides,
@@ -73,7 +73,7 @@ def patch_fetch(monkeypatch, hourly=None, five=None):
         return {sid: rows for sid, rows in source.items() if sid in statistic_ids}
 
     monkeypatch.setattr(
-        "custom_components.battery_sim.replay.async_fetch_statistics", fake_fetch
+        "custom_components.battery_sim_dev.replay.async_fetch_statistics", fake_fetch
     )
 
 

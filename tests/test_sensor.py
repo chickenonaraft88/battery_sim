@@ -16,7 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.core import State
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from custom_components.battery_sim.const import (
+from custom_components.battery_sim_dev.const import (
     ATTR_ENERGY_SAVED,
     ATTR_MONEY_SAVED,
     ATTR_STATUS,
