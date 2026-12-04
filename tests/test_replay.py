@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 
 import pytest
+import voluptuous as vol
 
 from homeassistant.helpers import device_registry as dr
 
@@ -15,9 +16,12 @@ from custom_components.battery_sim_dev.const import (
     CONF_END_OF_LIFE_DEGRADATION,
     CONF_MINIMUM_USER_SELECTABLE_SOC,
 )
+from custom_components.battery_sim_dev.octopus import OctopusError
 from custom_components.battery_sim_dev.replay import (
     OVERRIDABLE_OPTIONS,
+    Bucket,
     ReplayError,
+    TariffLookup,
     apply_overrides,
     async_replay,
     build_buckets,
@@ -613,3 +617,220 @@ class TestSimulateHistoryOverrides:
 
         assert response["success"] is False
         assert "Unsupported" in response["error"]
+
+
+IMPORT_CODE = "E-1R-COSY-22-12-08-A"
+EXPORT_CODE = "E-1R-AGILE-OUTGOING-19-05-13-A"
+HALF_HOUR = 1800
+
+
+def periods(*rates, start=START_TS, length=HALF_HOUR):
+    """Contiguous rate periods of ``length`` seconds, one per rate."""
+    return [
+        (start + i * length, start + (i + 1) * length, rate)
+        for i, rate in enumerate(rates)
+    ]
+
+
+def bucket(start_offset, seconds):
+    return Bucket(start=START_TS + start_offset, seconds=seconds, values={})
+
+
+class TestTariffLookupPeriods:
+    def test_five_minute_bucket_uses_the_half_hour_it_sits_in(self):
+        lookup = TariffLookup(periods=periods(10.0, 40.0), tariff_code=IMPORT_CODE)
+
+        assert lookup.at(bucket(0, FIVE)) == pytest.approx(10.0)
+        assert lookup.at(bucket(HALF_HOUR + FIVE, FIVE)) == pytest.approx(40.0)
+
+    def test_hourly_bucket_is_the_time_weighted_average(self):
+        lookup = TariffLookup(periods=periods(10.0, 40.0), tariff_code=IMPORT_CODE)
+
+        assert lookup.at(bucket(0, HOUR)) == pytest.approx(25.0)
+
+    def test_unequal_period_lengths_are_weighted_by_duration(self):
+        # Cheap for the first 15 minutes, then 3 times as expensive for 45.
+        lookup = TariffLookup(
+            periods=[
+                (START_TS, START_TS + 900, 10.0),
+                (START_TS + 900, START_TS + HOUR, 30.0),
+            ],
+            tariff_code=IMPORT_CODE,
+        )
+
+        assert lookup.at(bucket(0, HOUR)) == pytest.approx(25.0)
+
+    def test_bucket_outside_the_published_periods_has_no_tariff(self):
+        lookup = TariffLookup(periods=periods(10.0), tariff_code=IMPORT_CODE)
+
+        assert lookup.at(bucket(2 * HOUR, HOUR)) is None
+
+    def test_partial_coverage_averages_what_is_covered(self):
+        lookup = TariffLookup(periods=periods(10.0), tariff_code=IMPORT_CODE)
+
+        assert lookup.at(bucket(0, HOUR)) == pytest.approx(10.0)
+
+    def test_is_configured_and_names_its_source(self):
+        lookup = TariffLookup(periods=periods(10.0), tariff_code=IMPORT_CODE)
+
+        assert lookup.configured
+        assert lookup.source == IMPORT_CODE
+
+
+def patch_rates(monkeypatch, by_code):
+    async def fake_rates(hass, tariff_code, start, end):
+        value = by_code[tariff_code]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(
+        "custom_components.battery_sim_dev.replay.async_fetch_unit_rates", fake_rates
+    )
+
+
+class TestReplayWithTariffCodes:
+    async def test_prices_come_from_the_tariff_codes(self, hass, monkeypatch):
+        patch_rates(
+            monkeypatch,
+            {
+                # Import: 10p in hour 0, 30p in hour 1.
+                IMPORT_CODE: periods(10.0, 10.0, 30.0, 30.0),
+                # Export: half-hours of 20p and 40p in hour 0, so 30p on average.
+                EXPORT_CODE: periods(20.0, 40.0, 5.0, 5.0),
+            },
+        )
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            starting_soc=50,
+            import_tariff_code=IMPORT_CODE,
+            export_tariff_code=EXPORT_CODE,
+        )
+
+        # 2 kWh of export forgone at 30p, 1 kWh of import avoided at 30p.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(-60.0)
+        assert result["money_saved_on_imports"] == pytest.approx(30.0)
+        assert result["total_money_saved"] == pytest.approx(-30.0)
+        assert result["import_tariff_code"] == IMPORT_CODE
+        assert result["export_tariff_code"] == EXPORT_CODE
+        assert any("pence" in note for note in result["notes"])
+        assert any("half-hourly rates" in note for note in result["notes"])
+
+    async def test_codes_replace_the_devices_own_tariff(self, hass, monkeypatch):
+        patch_rates(monkeypatch, {IMPORT_CODE: periods(100.0, 100.0)})
+
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([1.0], [0.0]),
+            starting_soc=50,
+            import_tariff_code=IMPORT_CODE,
+        )
+
+        # The device's fixed 0.30 import tariff is not used.
+        assert result["money_saved_on_imports"] == pytest.approx(100.0)
+        # The export side still uses the device's fixed tariff.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(0.0)
+
+    async def test_one_code_leaves_the_other_direction_unpriced(
+        self, hass, monkeypatch
+    ):
+        patch_rates(monkeypatch, {IMPORT_CODE: periods(10.0, 10.0)})
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([1.0], [0.0]),
+            starting_soc=50,
+            import_tariff_code=IMPORT_CODE,
+        )
+
+        assert result["money_saved_on_imports"] == pytest.approx(10.0)
+        assert result["extra_money_earned_on_exports"] is None
+        assert result["export_tariff_code"] is None
+
+    async def test_periods_that_do_not_cover_the_replay_are_counted(
+        self, hass, monkeypatch
+    ):
+        # Rates exist for the first hour only; the second hour is unpriced.
+        patch_rates(monkeypatch, {IMPORT_CODE: periods(10.0, 10.0)})
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([1.0, 1.0], [0.0, 0.0]),
+            starting_soc=100,
+            import_tariff_code=IMPORT_CODE,
+        )
+
+        assert any("1 bucket(s)" in note for note in result["notes"])
+
+    async def test_octopus_errors_become_replay_errors(self, hass, monkeypatch):
+        patch_rates(monkeypatch, {IMPORT_CODE: OctopusError("Octopus said no")})
+
+        with pytest.raises(ReplayError, match="Octopus said no"):
+            await replay(
+                hass,
+                base_config(),
+                monkeypatch,
+                hourly=hourly_rows([1.0], [0.0]),
+                import_tariff_code=IMPORT_CODE,
+            )
+
+
+class TestSimulateHistoryTariffCodes:
+    async def test_service_passes_the_codes_through(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([1.0], [0.0]))
+        patch_rates(monkeypatch, {IMPORT_CODE: periods(10.0, 10.0)})
+        device = dr.async_get(hass).async_get_device_by_identifier(
+            (DOMAIN, entry.entry_id), entry.entry_id
+        )
+
+        response = await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": device.id,
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+                "starting_soc": 50,
+                "import_tariff_code": IMPORT_CODE,
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+        assert response["success"] is True
+        assert response["import_tariff_code"] == IMPORT_CODE
+        assert response["money_saved_on_imports"] == pytest.approx(10.0)
+
+    @pytest.mark.parametrize("field", ["import_tariff_code", "export_tariff_code"])
+    async def test_malformed_codes_are_rejected(self, hass, setup_battery, field):
+        entry, _handle = await setup_battery()
+        device = dr.async_get(hass).async_get_device_by_identifier(
+            (DOMAIN, entry.entry_id), entry.entry_id
+        )
+
+        with pytest.raises(vol.Invalid):
+            await hass.services.async_call(
+                DOMAIN,
+                "simulate_history",
+                {
+                    "device_id": device.id,
+                    "start": "2024-01-01 00:00:00+00:00",
+                    "end": "2024-01-02 00:00:00+00:00",
+                    field: "COSY-22-12-08",
+                },
+                blocking=True,
+                return_response=True,
+            )

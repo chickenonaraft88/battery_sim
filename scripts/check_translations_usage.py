@@ -153,6 +153,8 @@ def collect_used_paths() -> set[tuple[str, ...]]:
             "end",
             "starting_soc",
             "overrides",
+            "import_tariff_code",
+            "export_tariff_code",
         ),
     }
     for svc, fields in services.items():

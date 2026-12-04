@@ -270,6 +270,14 @@
         "overrides": {
           "name": "Overschrijvingen",
           "description": "Optionele batterijinstellingen die worden gebruikt in plaats van die van het apparaat, bijvoorbeeld size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc of nominal_inverter_power_kw. Al het andere komt van het apparaat."
+        },
+        "import_tariff_code": {
+          "name": "Importtariefcode",
+          "description": "Octopus-stroomtariefcode om import mee te waarderen in plaats van het tarief van het apparaat, bijvoorbeeld E-1R-COSY-22-12-08-A. Historische prijzen worden bij Octopus opgehaald."
+        },
+        "export_tariff_code": {
+          "name": "Exporttariefcode",
+          "description": "Octopus-stroomtariefcode om export mee te waarderen in plaats van het tarief van het apparaat, bijvoorbeeld E-1R-AGILE-OUTGOING-19-05-13-A. Historische prijzen worden bij Octopus opgehaald."
         }
       }
     }

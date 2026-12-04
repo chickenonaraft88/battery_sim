@@ -270,6 +270,14 @@
         "overrides": {
           "name": "Overrides",
           "description": "Optional battery settings to use instead of the device's, for example size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc or nominal_inverter_power_kw. Everything else comes from the device."
+        },
+        "import_tariff_code": {
+          "name": "Import tariff code",
+          "description": "Octopus electricity tariff code to price imports with instead of the device's tariff, for example E-1R-COSY-22-12-08-A. Historical rates are fetched from Octopus."
+        },
+        "export_tariff_code": {
+          "name": "Export tariff code",
+          "description": "Octopus electricity tariff code to price exports with instead of the device's tariff, for example E-1R-AGILE-OUTGOING-19-05-13-A. Historical rates are fetched from Octopus."
         }
       }
     }

@@ -10,10 +10,11 @@ a detached ``SimulatedBatteryHandle``. Nothing here touches live entities.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 from typing import Any
 
@@ -48,6 +49,7 @@ from .const import (
 )
 
 from .helpers import parse_efficiency_curve
+from .octopus import OctopusError, RatePeriod, async_fetch_unit_rates
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -272,21 +274,54 @@ class TariffLookup:
         sensor_id: str | None = None,
         hourly: dict[float, float | None] | None = None,
         five_minute: dict[float, float | None] | None = None,
+        periods: list[RatePeriod] | None = None,
+        tariff_code: str | None = None,
     ) -> None:
         self.fixed = fixed
         self.sensor_id = sensor_id
+        self.tariff_code = tariff_code
         self._hourly = hourly or {}
         self._five_minute = five_minute or {}
+        self._starts = [period[0] for period in periods or []]
+        self._ends = [period[1] for period in periods or []]
+        self._rates = [period[2] for period in periods or []]
+
+    @property
+    def source(self) -> str | None:
+        """Name of the sensor or tariff code the rates come from."""
+        return self.sensor_id or self.tariff_code
 
     @property
     def configured(self) -> bool:
         """Whether this input has any tariff source at all."""
-        return self.fixed is not None or self.sensor_id is not None
+        return (
+            self.fixed is not None
+            or self.sensor_id is not None
+            or self.tariff_code is not None
+        )
+
+    def _period_average(self, bucket: Bucket) -> float | None:
+        """Time-weighted average rate over a bucket, from published rate periods."""
+        bucket_start = bucket.start
+        bucket_end = bucket.start + bucket.seconds
+        index = max(bisect_right(self._starts, bucket_start) - 1, 0)
+        weighted = covered = 0.0
+        while index < len(self._starts) and self._starts[index] < bucket_end:
+            overlap = min(self._ends[index], bucket_end) - max(
+                self._starts[index], bucket_start
+            )
+            if overlap > 0:
+                weighted += overlap * self._rates[index]
+                covered += overlap
+            index += 1
+        return weighted / covered if covered else None
 
     def at(self, bucket: Bucket) -> float | None:
         """Return the tariff for a bucket, or ``None`` when it is unknown."""
         if self.fixed is not None:
             return self.fixed
+        if self.tariff_code is not None:
+            return self._period_average(bucket)
         if bucket.seconds == FIVE_MINUTE_SECONDS:
             value = self._five_minute.get(bucket.start)
             if value is not None:
@@ -350,12 +385,27 @@ async def _async_build_tariff(
     )
 
 
+async def _async_octopus_tariff(
+    hass: HomeAssistant, tariff_code: str, start: datetime, end: datetime
+) -> TariffLookup:
+    """Build a tariff lookup from the rates Octopus published for a tariff code."""
+    try:
+        periods = await async_fetch_unit_rates(
+            hass, tariff_code, start - timedelta(days=1), end
+        )
+    except OctopusError as err:
+        raise ReplayError(str(err)) from err
+    return TariffLookup(periods=periods, tariff_code=tariff_code)
+
+
 async def async_replay(
     hass: HomeAssistant,
     battery,
     start: datetime,
     end: datetime,
     starting_soc: float | None = None,
+    import_tariff_code: str | None = None,
+    export_tariff_code: str | None = None,
 ) -> dict[str, Any]:
     """Run historical statistics through ``battery`` and return the totals.
 
@@ -408,12 +458,23 @@ async def async_replay(
 
     battery._last_import_reading_sensor_data = import_inputs[0] if import_inputs else None
     battery._last_export_reading_sensor_data = export_inputs[0] if export_inputs else None
-    import_tariffs = await _async_build_tariff(
-        hass, battery._last_import_reading_sensor_data, start, end
-    )
-    export_tariffs = await _async_build_tariff(
-        hass, battery._last_export_reading_sensor_data, start, end
-    )
+    # A tariff code replaces whatever tariff the device itself is set up with.
+    if import_tariff_code:
+        import_tariffs = await _async_octopus_tariff(
+            hass, import_tariff_code, start, end
+        )
+    else:
+        import_tariffs = await _async_build_tariff(
+            hass, battery._last_import_reading_sensor_data, start, end
+        )
+    if export_tariff_code:
+        export_tariffs = await _async_octopus_tariff(
+            hass, export_tariff_code, start, end
+        )
+    else:
+        export_tariffs = await _async_build_tariff(
+            hass, battery._last_export_reading_sensor_data, start, end
+        )
 
     real_import = real_export = 0.0
     five_minute_count = hourly_count = bucket_gaps = 0
@@ -469,13 +530,24 @@ async def async_replay(
     ):
         if gaps:
             notes.append(
-                f"The {label} tariff sensor {lookup.sensor_id} had no recorded value "
+                f"The {label} tariff {lookup.source} had no value "
                 f"for {gaps} bucket(s); no money was counted for those."
             )
     if import_tariffs.sensor_id or export_tariffs.sensor_id:
         notes.append(
             "Tariff sensor history is a recorded mean per period, so the money "
             "figures are approximate when the price changed within a bucket."
+        )
+    for label, code in (("import", import_tariff_code), ("export", export_tariff_code)):
+        if code:
+            notes.append(
+                f"The {label} prices come from the Octopus tariff {code}, in pence "
+                "per kWh including VAT, so money figures are in pence."
+            )
+    if hourly_count and (import_tariff_code or export_tariff_code):
+        notes.append(
+            "Hourly buckets are priced with the average of the half-hourly rates "
+            "inside them, which is approximate when usage was uneven within the hour."
         )
     if hourly_count:
         notes.append(
@@ -515,5 +587,7 @@ async def async_replay(
         "extra_money_earned_on_exports": (
             round(sensors[ATTR_MONEY_SAVED_EXPORT], 4) if has_export_tariff else None
         ),
+        "import_tariff_code": import_tariff_code or None,
+        "export_tariff_code": export_tariff_code or None,
         "notes": notes,
     }

@@ -92,6 +92,7 @@ from .const import (
     SOLAR_POWER_CAP,
     SIMULATED_SENSOR,
 )
+from .octopus import TARIFF_CODE_PATTERN
 from .replay import (
     ReplayError,
     apply_overrides,
@@ -326,6 +327,8 @@ async def async_setup_entry(hass, entry) -> bool:
                 call.data["start"],
                 call.data["end"],
                 call.data.get("starting_soc"),
+                call.data.get("import_tariff_code"),
+                call.data.get("export_tariff_code"),
             )
         except ReplayError as err:
             return {"success": False, "error": str(err)}
@@ -389,6 +392,8 @@ async def async_setup_entry(hass, entry) -> bool:
                     vol.Coerce(float), vol.Range(min=0, max=100)
                 ),
                 vol.Optional("overrides"): dict,
+                vol.Optional("import_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
+                vol.Optional("export_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
             }),
             supports_response=SupportsResponse.ONLY,
         )

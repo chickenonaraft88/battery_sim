@@ -135,3 +135,17 @@ simulate_history:
       required: false
       selector:
         object:
+    import_tariff_code:
+      name: battery_sim.simulate_history.fields.import_tariff_code.name
+      description: battery_sim.simulate_history.fields.import_tariff_code.description
+      required: false
+      example: E-1R-COSY-22-12-08-A
+      selector:
+        text:
+    export_tariff_code:
+      name: battery_sim.simulate_history.fields.export_tariff_code.name
+      description: battery_sim.simulate_history.fields.export_tariff_code.description
+      required: false
+      example: E-1R-AGILE-OUTGOING-19-05-13-A
+      selector:
+        text:
