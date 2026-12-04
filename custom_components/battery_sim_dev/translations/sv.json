@@ -282,6 +282,10 @@
         "strategy": {
           "name": "Strategi",
           "description": "Styrregler för uppspelningen. Utelämna den för att köra i standardläge hela tiden. Alternativ: charge_hours (lokala timmar med tvingad laddning), discharge_hours (lokala timmar med tvingad urladdning), discharge_min_soc (procent, urladdning endast över detta), export_above_p (tvinga urladdning när exportpriset är minst så många pence) och default_mode (default_mode, discharge_only, charge_only eller pause_battery). En tom strategi använder Cosy Octopus tidsschema."
+        },
+        "trace": {
+          "name": "Spårning",
+          "description": "Lägger till en rad per intervall i svaret, med läge, laddningsnivå, flyttad energi, priser och pengar för intervallet. Användbart för att förstå ett resultat. Håll perioden kort, eftersom en rad läggs till för varje intervall."
         }
       }
     }

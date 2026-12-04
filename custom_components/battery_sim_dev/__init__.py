@@ -336,6 +336,7 @@ async def async_setup_entry(hass, entry) -> bool:
                 call.data.get("import_tariff_code"),
                 call.data.get("export_tariff_code"),
                 strategy=strategy,
+                trace=call.data.get("trace", False),
             )
         except (ReplayError, StrategyError) as err:
             return {"success": False, "error": str(err)}
@@ -400,6 +401,7 @@ async def async_setup_entry(hass, entry) -> bool:
                 ),
                 vol.Optional("overrides"): dict,
                 vol.Optional("strategy"): dict,
+                vol.Optional("trace"): cv.boolean,
                 vol.Optional("import_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
                 vol.Optional("export_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
             }),

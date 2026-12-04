@@ -282,6 +282,10 @@
         "strategy": {
           "name": "Strategie",
           "description": "Steuerungsregeln für die Wiedergabe. Ohne Angabe läuft sie durchgehend im Standardmodus. Optionen: charge_hours (lokale Stunden mit erzwungenem Laden), discharge_hours (lokale Stunden mit erzwungenem Entladen), discharge_min_soc (Prozent, Entladen nur darüber), export_above_p (Entladen erzwingen, wenn der Einspeisepreis mindestens so viele Pence beträgt) und default_mode (default_mode, discharge_only, charge_only oder pause_battery). Eine leere Strategie verwendet den Zeitplan von Cosy Octopus."
+        },
+        "trace": {
+          "name": "Protokoll",
+          "description": "Fügt der Antwort eine Zeile pro Intervall hinzu, mit Modus, Ladezustand, bewegter Energie, Preisen und Geld für dieses Intervall. Hilfreich, um das Ergebnis nachzuvollziehen. Den Zeitraum kurz halten, da für jedes Intervall eine Zeile entsteht."
         }
       }
     }

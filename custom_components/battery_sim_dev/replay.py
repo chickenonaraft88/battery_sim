@@ -399,6 +399,49 @@ async def _async_octopus_tariff(
     return TariffLookup(periods=periods, tariff_code=tariff_code)
 
 
+TRACE_COLUMNS = (
+    "local_time mode soc_after_percent real_import_kwh real_export_kwh "
+    "battery_in_kwh battery_out_kwh import_price_p export_price_p "
+    "import_money_p export_money_p"
+)
+
+
+def _trace_row(
+    bucket: Bucket,
+    mode: str,
+    soc: float,
+    real_import: float,
+    real_export: float,
+    battery_in: float,
+    battery_out: float,
+    import_price: float | None,
+    export_price: float | None,
+    import_money: float,
+    export_money: float,
+) -> str:
+    """Return one bucket as a compact line, in TRACE_COLUMNS order."""
+
+    def number(value: float | None) -> str:
+        return "-" if value is None else f"{value:.3f}".rstrip("0").rstrip(".") or "0"
+
+    local = dt_util.as_local(dt_util.utc_from_timestamp(bucket.start))
+    return " ".join(
+        (
+            local.strftime("%Y-%m-%d_%H:%M"),
+            mode,
+            number(soc),
+            number(real_import),
+            number(real_export),
+            number(battery_in),
+            number(battery_out),
+            number(import_price),
+            number(export_price),
+            number(import_money),
+            number(export_money),
+        )
+    )
+
+
 async def async_replay(
     hass: HomeAssistant,
     battery,
@@ -408,6 +451,7 @@ async def async_replay(
     import_tariff_code: str | None = None,
     export_tariff_code: str | None = None,
     strategy: Strategy | None = None,
+    trace: bool = False,
 ) -> dict[str, Any]:
     """Run historical statistics through ``battery`` and return the totals.
 
@@ -492,6 +536,8 @@ async def async_replay(
     five_minute_count = hourly_count = bucket_gaps = 0
     import_tariff_gaps = export_tariff_gaps = 0
     by_mode: dict[str, dict[str, float]] = {}
+    trace_rows: list[str] = []
+    by_month: dict[str, dict[str, float]] = {}
 
     for index, bucket in enumerate(buckets):
         import_amount = sum(bucket.values[sid] for sid in import_ids)
@@ -525,6 +571,9 @@ async def async_replay(
         mode = battery._battery_mode
         energy_in_before = battery._sensors[ATTR_ENERGY_BATTERY_IN]
         energy_out_before = battery._sensors[ATTR_ENERGY_BATTERY_OUT]
+        money_import_before = battery._sensors[ATTR_MONEY_SAVED_IMPORT]
+        money_export_before = battery._sensors[ATTR_MONEY_SAVED_EXPORT]
+        money_before = battery._sensors[ATTR_MONEY_SAVED]
 
         battery._last_battery_update_time = bucket.start
         battery.update_battery(
@@ -547,6 +596,50 @@ async def async_replay(
         mode_totals["energy_out_kwh"] += (
             battery._sensors[ATTR_ENERGY_BATTERY_OUT] - energy_out_before
         )
+        month = dt_util.as_local(dt_util.utc_from_timestamp(bucket.start)).strftime(
+            "%Y-%m"
+        )
+        month_totals = by_month.setdefault(
+            month,
+            {
+                "energy_in_kwh": 0.0,
+                "energy_out_kwh": 0.0,
+                "money_saved_on_imports": 0.0,
+                "extra_money_earned_on_exports": 0.0,
+                "total_money_saved": 0.0,
+            },
+        )
+        month_totals["energy_in_kwh"] += (
+            battery._sensors[ATTR_ENERGY_BATTERY_IN] - energy_in_before
+        )
+        month_totals["energy_out_kwh"] += (
+            battery._sensors[ATTR_ENERGY_BATTERY_OUT] - energy_out_before
+        )
+        month_totals["money_saved_on_imports"] += (
+            battery._sensors[ATTR_MONEY_SAVED_IMPORT] - money_import_before
+        )
+        month_totals["extra_money_earned_on_exports"] += (
+            battery._sensors[ATTR_MONEY_SAVED_EXPORT] - money_export_before
+        )
+        month_totals["total_money_saved"] += (
+            battery._sensors[ATTR_MONEY_SAVED] - money_before
+        )
+        if trace:
+            trace_rows.append(
+                _trace_row(
+                    bucket,
+                    mode,
+                    battery.charge_percentage,
+                    import_amount,
+                    export_amount,
+                    battery._sensors[ATTR_ENERGY_BATTERY_IN] - energy_in_before,
+                    battery._sensors[ATTR_ENERGY_BATTERY_OUT] - energy_out_before,
+                    import_tariff,
+                    export_tariff,
+                    battery._sensors[ATTR_MONEY_SAVED_IMPORT] - money_import_before,
+                    battery._sensors[ATTR_MONEY_SAVED_EXPORT] - money_export_before,
+                )
+            )
         if index % YIELD_EVERY == YIELD_EVERY - 1:
             await asyncio.sleep(0)
 
@@ -601,7 +694,7 @@ async def async_replay(
             "and were treated as zero for that sensor."
         )
 
-    return {
+    result = {
         "success": True,
         "battery": battery.name,
         "start": dt_util.as_local(
@@ -637,7 +730,19 @@ async def async_replay(
             }
             for mode, totals in by_mode.items()
         },
+        "by_month": {
+            month: {
+                key: round(value, 4)
+                for key, value in totals.items()
+                if has_tariff or not key.startswith(("money", "extra", "total"))
+            }
+            for month, totals in by_month.items()
+        },
         "import_tariff_code": import_tariff_code or None,
         "export_tariff_code": export_tariff_code or None,
         "notes": notes,
     }
+    if trace:
+        result["trace_columns"] = TRACE_COLUMNS
+        result["trace"] = trace_rows
+    return result

@@ -282,6 +282,10 @@
         "strategy": {
           "name": "Strategy",
           "description": "Control rules for the replay. Omit it to run in the default mode throughout. Options: charge_hours (local hours to force charge), discharge_hours (local hours to force discharge), discharge_min_soc (percent, discharge only above this), export_above_p (force discharge when the export price is at least this many pence) and default_mode (default_mode, discharge_only, charge_only or pause_battery). An empty strategy uses the Cosy Octopus timetable."
+        },
+        "trace": {
+          "name": "Trace",
+          "description": "Include one line per bucket in the response, showing the mode used, state of charge, energy moved, prices and money for that bucket. Useful for finding out why a run gave the result it did. Keep the period short, as it adds a line for every bucket."
         }
       }
     }

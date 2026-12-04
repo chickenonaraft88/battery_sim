@@ -1106,3 +1106,95 @@ class TestSimulateHistoryStrategy:
 
         assert response["success"] is False
         assert "0 to 23" in response["error"]
+
+
+class TestReplayTrace:
+    async def test_trace_is_omitted_by_default(self, hass, monkeypatch):
+        result = await replay(
+            hass, base_config(), monkeypatch, hourly=hourly_rows([0.0], [1.0])
+        )
+
+        assert "trace" not in result
+
+    async def test_trace_has_a_line_per_bucket(self, hass, london, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 3.0], [2.0, 0.0]),
+            starting_soc=10,
+            trace=True,
+        )
+
+        columns = result["trace_columns"].split()
+        assert len(result["trace"]) == 2
+        rows = [dict(zip(columns, line.split())) for line in result["trace"]]
+        assert rows[0]["local_time"] == "2024-01-01_00:00"
+        assert rows[1]["local_time"] == "2024-01-01_01:00"
+        assert rows[0]["mode"] == "default_mode"
+        assert float(rows[0]["battery_in_kwh"]) > 0
+        assert float(rows[0]["real_export_kwh"]) == 2.0
+        assert float(rows[1]["battery_out_kwh"]) > 0
+        assert float(rows[1]["import_price_p"]) == pytest.approx(0.30)
+
+    async def test_trace_shows_the_strategy_mode_and_missing_prices(
+        self, hass, london, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [0.0]),
+            strategy=parse_strategy({"charge_hours": [0]}),
+            trace=True,
+        )
+
+        columns = result["trace_columns"].split()
+        (row,) = [dict(zip(columns, line.split())) for line in result["trace"]]
+        assert row["mode"] == "force_charge"
+        assert row["import_price_p"] == "-"
+        assert row["export_price_p"] == "-"
+
+
+class TestReplayByMonth:
+    async def test_totals_are_split_by_local_month(self, hass, london, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 3.0], [2.0, 0.0]),
+            starting_soc=10,
+        )
+
+        assert list(result["by_month"]) == ["2024-01"]
+        month = result["by_month"]["2024-01"]
+        assert month["energy_in_kwh"] == pytest.approx(result["battery_energy_in_kwh"])
+        assert month["energy_out_kwh"] == pytest.approx(
+            result["battery_energy_out_kwh"]
+        )
+        assert month["total_money_saved"] == pytest.approx(result["total_money_saved"])
+
+    async def test_months_add_up_to_the_totals(self, hass, london, monkeypatch):
+        day = 24
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0] * day * 32, [1.0] * day * 32),
+            end=datetime(2024, 2, 5, tzinfo=timezone.utc),
+            starting_soc=10,
+        )
+
+        assert list(result["by_month"]) == ["2024-01", "2024-02"]
+        assert sum(m["total_money_saved"] for m in result["by_month"].values()) == (
+            pytest.approx(result["total_money_saved"], rel=1e-3)
+        )
+
+    async def test_money_is_left_out_without_a_tariff(
+        self, hass, london, monkeypatch
+    ):
+        result = await replay(
+            hass, base_config(), monkeypatch, hourly=hourly_rows([0.0], [1.0])
+        )
+
+        assert set(result["by_month"]["2024-01"]) == {"energy_in_kwh", "energy_out_kwh"}
