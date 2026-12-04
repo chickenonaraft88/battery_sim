@@ -278,6 +278,10 @@
         "export_tariff_code": {
           "name": "Export-Tarifcode",
           "description": "Octopus-Stromtarifcode zur Bewertung der Einspeisung anstelle des Gerätetarifs, zum Beispiel E-1R-AGILE-OUTGOING-19-05-13-A. Historische Preise werden von Octopus abgerufen."
+        },
+        "strategy": {
+          "name": "Strategie",
+          "description": "Steuerungsregeln für die Wiedergabe. Ohne Angabe läuft sie durchgehend im Standardmodus. Optionen: charge_hours (lokale Stunden mit erzwungenem Laden), discharge_hours (lokale Stunden mit erzwungenem Entladen), discharge_min_soc (Prozent, Entladen nur darüber), export_above_p (Entladen erzwingen, wenn der Einspeisepreis mindestens so viele Pence beträgt) und default_mode (default_mode, discharge_only, charge_only oder pause_battery). Eine leere Strategie verwendet den Zeitplan von Cosy Octopus."
         }
       }
     }

@@ -50,6 +50,7 @@ from .const import (
 
 from .helpers import parse_efficiency_curve
 from .octopus import OctopusError, RatePeriod, async_fetch_unit_rates
+from .strategy import Strategy
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -406,6 +407,7 @@ async def async_replay(
     starting_soc: float | None = None,
     import_tariff_code: str | None = None,
     export_tariff_code: str | None = None,
+    strategy: Strategy | None = None,
 ) -> dict[str, Any]:
     """Run historical statistics through ``battery`` and return the totals.
 
@@ -476,9 +478,20 @@ async def async_replay(
             hass, battery._last_export_reading_sensor_data, start, end
         )
 
+    if (
+        strategy is not None
+        and strategy.export_above_p is not None
+        and not export_tariffs.configured
+    ):
+        raise ReplayError(
+            "The strategy option export_above_p needs an export tariff, either on "
+            "the device or through export_tariff_code."
+        )
+
     real_import = real_export = 0.0
     five_minute_count = hourly_count = bucket_gaps = 0
     import_tariff_gaps = export_tariff_gaps = 0
+    by_mode: dict[str, dict[str, float]] = {}
 
     for index, bucket in enumerate(buckets):
         import_amount = sum(bucket.values[sid] for sid in import_ids)
@@ -502,6 +515,17 @@ async def async_replay(
 
         # Each bucket is simulated on its own, so a gap in the history is
         # skipped instead of being treated as one long interval.
+        if strategy is not None:
+            local_hour = dt_util.as_local(
+                dt_util.utc_from_timestamp(bucket.start)
+            ).hour
+            battery._battery_mode = strategy.mode_for(
+                local_hour, battery.charge_percentage, export_tariff
+            )
+        mode = battery._battery_mode
+        energy_in_before = battery._sensors[ATTR_ENERGY_BATTERY_IN]
+        energy_out_before = battery._sensors[ATTR_ENERGY_BATTERY_OUT]
+
         battery._last_battery_update_time = bucket.start
         battery.update_battery(
             import_amount,
@@ -511,6 +535,17 @@ async def async_replay(
             import_tariff=import_tariff,
             export_tariff=export_tariff,
             notify=False,
+        )
+
+        mode_totals = by_mode.setdefault(
+            mode, {"buckets": 0, "energy_in_kwh": 0.0, "energy_out_kwh": 0.0}
+        )
+        mode_totals["buckets"] += 1
+        mode_totals["energy_in_kwh"] += (
+            battery._sensors[ATTR_ENERGY_BATTERY_IN] - energy_in_before
+        )
+        mode_totals["energy_out_kwh"] += (
+            battery._sensors[ATTR_ENERGY_BATTERY_OUT] - energy_out_before
         )
         if index % YIELD_EVERY == YIELD_EVERY - 1:
             await asyncio.sleep(0)
@@ -544,6 +579,12 @@ async def async_replay(
                 f"The {label} prices come from the Octopus tariff {code}, in pence "
                 "per kWh including VAT, so money figures are in pence."
             )
+    if strategy is not None:
+        notes.append(
+            "Control follows the strategy's time and price rules only. A planner's "
+            "own decisions (such as Predbat's status or grid events) are not "
+            "available historically, so they are not replayed."
+        )
     if hourly_count and (import_tariff_code or export_tariff_code):
         notes.append(
             "Hourly buckets are priced with the average of the half-hourly rates "
@@ -587,6 +628,15 @@ async def async_replay(
         "extra_money_earned_on_exports": (
             round(sensors[ATTR_MONEY_SAVED_EXPORT], 4) if has_export_tariff else None
         ),
+        "strategy": strategy.describe() if strategy is not None else None,
+        "by_mode": {
+            mode: {
+                "buckets": int(totals["buckets"]),
+                "energy_in_kwh": round(totals["energy_in_kwh"], 4),
+                "energy_out_kwh": round(totals["energy_out_kwh"], 4),
+            }
+            for mode, totals in by_mode.items()
+        },
         "import_tariff_code": import_tariff_code or None,
         "export_tariff_code": export_tariff_code or None,
         "notes": notes,

@@ -278,6 +278,10 @@
         "export_tariff_code": {
           "name": "Exporttariffkod",
           "description": "Octopus eltariffkod som används för att prissätta export i stället för enhetens tariff, till exempel E-1R-AGILE-OUTGOING-19-05-13-A. Historiska priser hämtas från Octopus."
+        },
+        "strategy": {
+          "name": "Strategi",
+          "description": "Styrregler för uppspelningen. Utelämna den för att köra i standardläge hela tiden. Alternativ: charge_hours (lokala timmar med tvingad laddning), discharge_hours (lokala timmar med tvingad urladdning), discharge_min_soc (procent, urladdning endast över detta), export_above_p (tvinga urladdning när exportpriset är minst så många pence) och default_mode (default_mode, discharge_only, charge_only eller pause_battery). En tom strategi använder Cosy Octopus tidsschema."
         }
       }
     }

@@ -93,6 +93,7 @@ from .const import (
     SIMULATED_SENSOR,
 )
 from .octopus import TARIFF_CODE_PATTERN
+from .strategy import StrategyError, parse_strategy
 from .replay import (
     ReplayError,
     apply_overrides,
@@ -320,6 +321,11 @@ async def async_setup_entry(hass, entry) -> bool:
             # Replay on a detached copy of the device's configuration, with any
             # overrides applied, so live entities are never affected.
             config = apply_overrides(handle_entry._config, overrides)
+            strategy = (
+                parse_strategy(call.data["strategy"])
+                if "strategy" in call.data
+                else None
+            )
             replay_battery = SimulatedBatteryHandle(config, hass, detached=True)
             result = await async_replay(
                 hass,
@@ -329,8 +335,9 @@ async def async_setup_entry(hass, entry) -> bool:
                 call.data.get("starting_soc"),
                 call.data.get("import_tariff_code"),
                 call.data.get("export_tariff_code"),
+                strategy=strategy,
             )
-        except ReplayError as err:
+        except (ReplayError, StrategyError) as err:
             return {"success": False, "error": str(err)}
 
         result["overrides"] = dict(overrides)
@@ -392,6 +399,7 @@ async def async_setup_entry(hass, entry) -> bool:
                     vol.Coerce(float), vol.Range(min=0, max=100)
                 ),
                 vol.Optional("overrides"): dict,
+                vol.Optional("strategy"): dict,
                 vol.Optional("import_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
                 vol.Optional("export_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
             }),

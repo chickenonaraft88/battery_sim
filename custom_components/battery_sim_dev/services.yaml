@@ -149,3 +149,10 @@ simulate_history:
       example: E-1R-AGILE-OUTGOING-19-05-13-A
       selector:
         text:
+    strategy:
+      name: battery_sim.simulate_history.fields.strategy.name
+      description: battery_sim.simulate_history.fields.strategy.description
+      required: false
+      example: '{"charge_hours": [4, 5, 6, 13, 14, 15, 22, 23], "discharge_hours": [16, 17, 18], "discharge_min_soc": 30}'
+      selector:
+        object:

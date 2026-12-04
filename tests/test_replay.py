@@ -17,6 +17,7 @@ from custom_components.battery_sim_dev.const import (
     CONF_MINIMUM_USER_SELECTABLE_SOC,
 )
 from custom_components.battery_sim_dev.octopus import OctopusError
+from custom_components.battery_sim_dev.strategy import parse_strategy
 from custom_components.battery_sim_dev.replay import (
     OVERRIDABLE_OPTIONS,
     Bucket,
@@ -834,3 +835,274 @@ class TestSimulateHistoryTariffCodes:
                 blocking=True,
                 return_response=True,
             )
+
+
+@pytest.fixture
+async def london(hass):
+    """Use London time, which matches UTC in January."""
+    await hass.config.async_set_time_zone("Europe/London")
+
+
+class TestReplayWithStrategy:
+    async def test_timetable_force_charges_then_discharges(
+        self, hass, london, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 10.0], [0.0, 0.0]),
+            starting_soc=10,
+            strategy=parse_strategy(
+                {
+                    "charge_hours": [0],
+                    "discharge_hours": [1],
+                    "discharge_min_soc": 0,
+                }
+            ),
+        )
+
+        charge = result["by_mode"]["force_charge"]
+        discharge = result["by_mode"]["force_discharge"]
+        assert charge["buckets"] == 1
+        assert charge["energy_in_kwh"] > 0
+        assert discharge["buckets"] == 1
+        assert discharge["energy_out_kwh"] > 0
+        # Grid charging costs the import tariff. The hour has more import than the
+        # battery can deliver, so every kWh discharged saves it.
+        assert result["money_saved_on_imports"] == pytest.approx(
+            (result["battery_energy_out_kwh"] - result["battery_energy_in_kwh"]) * 0.30
+        )
+
+    async def test_discharge_window_respects_the_minimum_soc(
+        self, hass, london, monkeypatch
+    ):
+        strategy = parse_strategy(
+            {
+                "charge_hours": [],
+                "discharge_hours": [1],
+                "discharge_min_soc": 90,
+                "default_mode": "pause_battery",
+            }
+        )
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 3.0], [0.0, 0.0]),
+            starting_soc=50,
+            strategy=strategy,
+        )
+
+        assert result["battery_energy_out_kwh"] == 0
+        assert result["by_mode"] == {
+            "pause_battery": {"buckets": 2, "energy_in_kwh": 0.0, "energy_out_kwh": 0.0}
+        }
+
+    async def test_discharge_window_runs_above_the_minimum_soc(
+        self, hass, london, monkeypatch
+    ):
+        strategy = parse_strategy(
+            {
+                "charge_hours": [],
+                "discharge_hours": [1],
+                "discharge_min_soc": 10,
+                "default_mode": "pause_battery",
+            }
+        )
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 3.0], [0.0, 0.0]),
+            starting_soc=50,
+            strategy=strategy,
+        )
+
+        assert result["battery_energy_out_kwh"] > 0
+        assert result["by_mode"]["force_discharge"]["buckets"] == 1
+        assert result["by_mode"]["pause_battery"]["buckets"] == 1
+
+    async def test_discharge_only_default_does_not_charge_from_export(
+        self, hass, london, monkeypatch
+    ):
+        strategy = parse_strategy(
+            {"charge_hours": [], "discharge_hours": [], "default_mode": "discharge_only"}
+        )
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [2.0]),
+            starting_soc=0,
+            strategy=strategy,
+        )
+
+        assert result["battery_energy_in_kwh"] == 0
+
+    async def test_export_price_threshold_forces_discharge_to_the_grid(
+        self, hass, london, monkeypatch
+    ):
+        # Export pays 10p in hour 0 and 50p in hour 1.
+        patch_rates(monkeypatch, {EXPORT_CODE: periods(10.0, 10.0, 50.0, 50.0)})
+        strategy = parse_strategy(
+            {
+                "charge_hours": [],
+                "discharge_hours": [],
+                "export_above_p": 40,
+                "default_mode": "pause_battery",
+            }
+        )
+
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 0.0], [0.0, 0.0]),
+            starting_soc=100,
+            export_tariff_code=EXPORT_CODE,
+            strategy=strategy,
+        )
+
+        assert result["by_mode"]["pause_battery"]["buckets"] == 1
+        assert result["by_mode"]["force_discharge"]["buckets"] == 1
+        assert result["battery_energy_out_kwh"] > 0
+        # Everything discharged went to the grid at the hour-1 export price.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(
+            result["battery_energy_out_kwh"] * 50.0
+        )
+
+    async def test_export_threshold_needs_an_export_tariff(
+        self, hass, london, monkeypatch
+    ):
+        with pytest.raises(ReplayError, match="needs an export tariff"):
+            await replay(
+                hass,
+                base_config(),
+                monkeypatch,
+                hourly=hourly_rows([0.0], [0.0]),
+                strategy=parse_strategy({"export_above_p": 40}),
+            )
+
+    async def test_hours_are_local_hours(self, hass, monkeypatch):
+        # 00:00 UTC is 09:00 in Tokyo.
+        await hass.config.async_set_time_zone("Asia/Tokyo")
+        charge_at_nine = parse_strategy({"charge_hours": [9], "discharge_hours": []})
+        charge_at_zero = parse_strategy({"charge_hours": [0], "discharge_hours": []})
+
+        nine = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [0.0]),
+            strategy=charge_at_nine,
+        )
+        zero = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [0.0]),
+            strategy=charge_at_zero,
+        )
+
+        assert "force_charge" in nine["by_mode"]
+        assert "force_charge" not in zero["by_mode"]
+
+    async def test_strategy_is_echoed_and_the_planner_caveat_noted(
+        self, hass, london, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [0.0]),
+            strategy=parse_strategy({"charge_hours": [3]}),
+        )
+
+        assert result["strategy"]["charge_hours"] == [3]
+        assert any("Predbat" in note for note in result["notes"])
+
+    async def test_without_a_strategy_everything_runs_in_the_default_mode(
+        self, hass, monkeypatch
+    ):
+        result = await replay(
+            hass, base_config(), monkeypatch, hourly=hourly_rows([0.0, 0.0], [1.0, 1.0])
+        )
+
+        assert result["strategy"] is None
+        assert list(result["by_mode"]) == ["default_mode"]
+        assert result["by_mode"]["default_mode"]["buckets"] == 2
+        assert not any("Predbat" in note for note in result["notes"])
+
+
+class TestSimulateHistoryStrategy:
+    @staticmethod
+    def _device_id(hass, entry):
+        return (
+            dr.async_get(hass)
+            .async_get_device_by_identifier((DOMAIN, entry.entry_id), entry.entry_id)
+            .id
+        )
+
+    async def _call(self, hass, entry, **extra):
+        return await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": self._device_id(hass, entry),
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+                "starting_soc": 10,
+                **extra,
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+    async def test_service_applies_the_strategy(
+        self, hass, london, setup_battery, monkeypatch
+    ):
+        entry, handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0, 3.0], [0.0, 0.0]))
+        live_mode = handle._battery_mode
+
+        response = await self._call(
+            hass,
+            entry,
+            strategy={
+                "charge_hours": [0],
+                "discharge_hours": [1],
+                "discharge_min_soc": 0,
+            },
+        )
+
+        assert response["success"] is True
+        assert response["strategy"]["charge_hours"] == [0]
+        assert response["by_mode"]["force_charge"]["buckets"] == 1
+        # The live battery's mode is not touched by the replay.
+        assert handle._battery_mode == live_mode
+
+    async def test_empty_strategy_means_the_default_timetable(
+        self, hass, london, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([0.0], [0.0]))
+
+        response = await self._call(hass, entry, strategy={})
+
+        assert response["strategy"]["charge_hours"] == [4, 5, 6, 13, 14, 15, 22, 23]
+        assert response["strategy"]["discharge_hours"] == [16, 17, 18]
+
+    async def test_invalid_strategy_is_returned_as_an_error(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([0.0], [0.0]))
+
+        response = await self._call(hass, entry, strategy={"charge_hours": [25]})
+
+        assert response["success"] is False
+        assert "0 to 23" in response["error"]

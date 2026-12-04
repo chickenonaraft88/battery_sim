@@ -278,6 +278,10 @@
         "export_tariff_code": {
           "name": "Export tariff code",
           "description": "Octopus electricity tariff code to price exports with instead of the device's tariff, for example E-1R-AGILE-OUTGOING-19-05-13-A. Historical rates are fetched from Octopus."
+        },
+        "strategy": {
+          "name": "Strategy",
+          "description": "Control rules for the replay. Omit it to run in the default mode throughout. Options: charge_hours (local hours to force charge), discharge_hours (local hours to force discharge), discharge_min_soc (percent, discharge only above this), export_above_p (force discharge when the export price is at least this many pence) and default_mode (default_mode, discharge_only, charge_only or pause_battery). An empty strategy uses the Cosy Octopus timetable."
         }
       }
     }

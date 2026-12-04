@@ -278,6 +278,10 @@
         "export_tariff_code": {
           "name": "Exporttariefcode",
           "description": "Octopus-stroomtariefcode om export mee te waarderen in plaats van het tarief van het apparaat, bijvoorbeeld E-1R-AGILE-OUTGOING-19-05-13-A. Historische prijzen worden bij Octopus opgehaald."
+        },
+        "strategy": {
+          "name": "Strategie",
+          "description": "Regels voor de aansturing van de weergave. Laat leeg om steeds in de standaardmodus te draaien. Opties: charge_hours (lokale uren om geforceerd te laden), discharge_hours (lokale uren om geforceerd te ontladen), discharge_min_soc (procent, alleen ontladen erboven), export_above_p (ontladen forceren als de exportprijs minstens zoveel pence is) en default_mode (default_mode, discharge_only, charge_only of pause_battery). Een lege strategie gebruikt het schema van Cosy Octopus."
         }
       }
     }

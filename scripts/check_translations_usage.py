@@ -155,6 +155,7 @@ def collect_used_paths() -> set[tuple[str, ...]]:
             "overrides",
             "import_tariff_code",
             "export_tariff_code",
+            "strategy",
         ),
     }
     for svc, fields in services.items():
