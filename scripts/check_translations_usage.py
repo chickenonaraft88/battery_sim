@@ -147,6 +147,13 @@ def collect_used_paths() -> set[tuple[str, ...]]:
         "set_battery_cycles": ("device_id", "battery_cycles"),
         "get_efficiency": ("device_id", "efficiency_type", "power_level"),
         "set_stored_energy_value": ("device_id", "stored_energy_value"),
+        "simulate_history": (
+            "device_id",
+            "start",
+            "end",
+            "starting_soc",
+            "overrides",
+        ),
     }
     for svc, fields in services.items():
         used.add(("services", svc, "name"))

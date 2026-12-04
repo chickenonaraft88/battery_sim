@@ -246,6 +246,32 @@
           "description": "Totalt monetärt värde som för närvarande tilldelas energin som lagras i batteriet"
         }
       }
+    },
+    "simulate_history": {
+      "name": "Simulera historik",
+      "description": "Spelar upp inspelad energistatistik med en kopia av det här simulerade batteriet och returnerar summorna. Live-sensorerna ändras inte.",
+      "fields": {
+        "device_id": {
+          "name": "Målbatterienhet",
+          "description": "Enhet vars konfiguration spelas upp."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Början av perioden som ska simuleras."
+        },
+        "end": {
+          "name": "Slut",
+          "description": "Slutet av perioden som ska simuleras."
+        },
+        "starting_soc": {
+          "name": "Startladdning",
+          "description": "Startladdning i procent. Standard är lägsta laddningsnivå."
+        },
+        "overrides": {
+          "name": "Åsidosättningar",
+          "description": "Valfria batteriinställningar som används i stället för enhetens, till exempel size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc eller nominal_inverter_power_kw. Allt annat kommer från enheten."
+        }
+      }
     }
   }
 }

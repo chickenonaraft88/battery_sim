@@ -23,6 +23,7 @@ SERVICES = (
     "set_battery_cycles",
     "get_efficiency",
     "set_stored_energy_value",
+    "simulate_history",
 )
 
 

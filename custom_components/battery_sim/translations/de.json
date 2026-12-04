@@ -246,6 +246,32 @@
           "description": "Gesamter Geldwert, der aktuell der in der Batterie gespeicherten Energie zugeordnet ist"
         }
       }
+    },
+    "simulate_history": {
+      "name": "Verlauf simulieren",
+      "description": "Spielt aufgezeichnete Energiestatistiken mit einer Kopie dieser simulierten Batterie ab und gibt die Summen zurück. Die Live-Sensoren werden nicht verändert.",
+      "fields": {
+        "device_id": {
+          "name": "Ziel-Batteriegerät",
+          "description": "Gerät, dessen Konfiguration abgespielt wird."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Beginn des zu simulierenden Zeitraums."
+        },
+        "end": {
+          "name": "Ende",
+          "description": "Ende des zu simulierenden Zeitraums."
+        },
+        "starting_soc": {
+          "name": "Anfänglicher Ladezustand",
+          "description": "Anfänglicher Ladezustand in Prozent. Standard ist der minimale Ladezustand."
+        },
+        "overrides": {
+          "name": "Überschreibungen",
+          "description": "Optionale Batterieeinstellungen, die anstelle der des Geräts verwendet werden, zum Beispiel size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc oder nominal_inverter_power_kw. Alles andere stammt vom Gerät."
+        }
+      }
     }
   }
 }

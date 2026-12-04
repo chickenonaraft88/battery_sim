@@ -5,6 +5,7 @@ import pytest
 
 from homeassistant.core import Event
 
+from custom_components.battery_sim import SimulatedBatteryHandle
 from custom_components.battery_sim.const import (
     ATTR_AVERAGE_ENERGY_VALUE,
     ATTR_ENERGY_BATTERY_IN,
@@ -867,3 +868,71 @@ class TestLegacyConfig:
             for unsub in handle._listeners:
                 unsub()
             handle._listeners.clear()
+
+
+class TestReplayParameters:
+    """update_battery can replay an interval with injected time and tariffs."""
+
+    def test_explicit_now_defines_interval(self, make_handle):
+        handle = make_handle()
+        link_meter_readings(handle)
+        handle._last_battery_update_time = 1_000_000.0
+
+        handle.update_battery(0.0, 2.0, now=1_000_000.0 + ONE_HOUR)
+
+        # Identical to a real one hour interval ending now.
+        assert handle._charge_state == pytest.approx(5.0 + 2.0 * 0.8)
+        assert handle._sensors[CHARGING_RATE] == pytest.approx(2.0)
+        assert handle._last_battery_update_time == 1_000_000.0 + ONE_HOUR
+
+    def test_explicit_tariffs_override_live_lookup(self, make_handle):
+        # Tariff sensors are configured but have no state, so the live lookup
+        # would find nothing.
+        handle = make_handle(config_with_tariff_sensors())
+        link_meter_readings(handle)
+        rewind_last_update(handle, ONE_HOUR)
+
+        handle.update_battery(1.0, 0.0, import_tariff=0.30, export_tariff=0.05)
+
+        energy_saved = handle._sensors[ATTR_ENERGY_SAVED]
+        assert energy_saved > 0
+        assert handle._sensors[ATTR_MONEY_SAVED_IMPORT] == pytest.approx(
+            energy_saved * 0.30
+        )
+
+    def test_explicit_none_tariff_means_no_tariff(self, make_handle):
+        handle = make_handle(config_with_fixed_tariffs())
+        link_meter_readings(handle)
+        rewind_last_update(handle, ONE_HOUR)
+
+        handle.update_battery(1.0, 0.0, import_tariff=None, export_tariff=None)
+
+        assert handle._sensors[ATTR_ENERGY_SAVED] > 0
+        assert handle._sensors[ATTR_MONEY_SAVED] == 0.0
+
+    def test_notify_false_suppresses_signal(self, make_handle, monkeypatch):
+        sent = []
+        monkeypatch.setattr(
+            "custom_components.battery_sim.dispatcher_send",
+            lambda *args: sent.append(args),
+        )
+        handle = make_handle()
+        link_meter_readings(handle)
+        rewind_last_update(handle, ONE_HOUR)
+
+        handle.update_battery(0.0, 1.0, notify=False)
+        assert sent == []
+
+        rewind_last_update(handle, ONE_HOUR)
+        handle.update_battery(0.0, 1.0)
+        assert len(sent) == 1
+
+    def test_detached_handle_has_no_listeners_and_still_simulates(self, hass):
+        handle = SimulatedBatteryHandle(base_config(), hass, detached=True)
+        assert handle._listeners == []
+        link_meter_readings(handle)
+        handle._last_battery_update_time = 0.0
+
+        handle.update_battery(0.0, 2.0, now=float(ONE_HOUR), notify=False)
+
+        assert handle._charge_state == pytest.approx(5.0 + 2.0 * 0.8)

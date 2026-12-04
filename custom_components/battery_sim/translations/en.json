@@ -246,6 +246,32 @@
           "description": "Total monetary value currently assigned to the energy stored in the battery"
         }
       }
+    },
+    "simulate_history": {
+      "name": "Simulate History",
+      "description": "Replay recorded energy statistics through a copy of this simulated battery and return the totals. Live sensors are not changed.",
+      "fields": {
+        "device_id": {
+          "name": "Target Battery Device",
+          "description": "Device whose configuration is replayed."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Start of the period to simulate."
+        },
+        "end": {
+          "name": "End",
+          "description": "End of the period to simulate."
+        },
+        "starting_soc": {
+          "name": "Starting State of Charge",
+          "description": "Starting state of charge in percent. Defaults to the minimum state of charge."
+        },
+        "overrides": {
+          "name": "Overrides",
+          "description": "Optional battery settings to use instead of the device's, for example size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc or nominal_inverter_power_kw. Everything else comes from the device."
+        }
+      }
     }
   }
 }

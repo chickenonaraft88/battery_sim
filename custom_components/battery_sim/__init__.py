@@ -92,6 +92,12 @@ from .const import (
     SOLAR_POWER_CAP,
     SIMULATED_SENSOR,
 )
+from .replay import (
+    ReplayError,
+    apply_overrides,
+    async_replay,
+    describe_configuration,
+)
 from .helpers import (
     device_display_name,
     find_empty_battery_devices,
@@ -147,6 +153,10 @@ CONFIG_SCHEMA = vol.Schema(
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Sentinel meaning "look the tariff up from live Home Assistant state".
+# ``None`` cannot be used for this because it already means "no tariff info".
+_LIVE_TARIFF = object()
 SERVICE_REGISTRATION_KEY = f"{DOMAIN}_services_registered"
 
 INITIAL_SOC_RATIO = 0.5
@@ -295,6 +305,35 @@ async def async_setup_entry(hass, entry) -> bool:
         else:
             _LOGGER.error("No handle matched for device_id: %s", device_id)
 
+    async def handle_simulate_history(call):
+        device_id = call.data["device_id"]
+        handle_entry = _get_handle_for_device_id(device_id)
+        if handle_entry is None:
+            return {
+                "success": False,
+                "error": f"No simulated battery found for device_id {device_id}",
+            }
+
+        overrides = call.data.get("overrides") or {}
+        try:
+            # Replay on a detached copy of the device's configuration, with any
+            # overrides applied, so live entities are never affected.
+            config = apply_overrides(handle_entry._config, overrides)
+            replay_battery = SimulatedBatteryHandle(config, hass, detached=True)
+            result = await async_replay(
+                hass,
+                replay_battery,
+                call.data["start"],
+                call.data["end"],
+                call.data.get("starting_soc"),
+            )
+        except ReplayError as err:
+            return {"success": False, "error": str(err)}
+
+        result["overrides"] = dict(overrides)
+        result["configuration"] = describe_configuration(config)
+        return result
+
     if not hass.data.get(SERVICE_REGISTRATION_KEY):
         hass.services.async_register(
             DOMAIN,
@@ -336,6 +375,22 @@ async def async_setup_entry(hass, entry) -> bool:
                 vol.Required("device_id"): str,
                 vol.Required("stored_energy_value"): vol.Coerce(float)
             }),
+        )
+
+        hass.services.async_register(
+            DOMAIN,
+            "simulate_history",
+            handle_simulate_history,
+            schema=vol.Schema({
+                vol.Required("device_id"): str,
+                vol.Required("start"): cv.datetime,
+                vol.Required("end"): cv.datetime,
+                vol.Optional("starting_soc"): vol.All(
+                    vol.Coerce(float), vol.Range(min=0, max=100)
+                ),
+                vol.Optional("overrides"): dict,
+            }),
+            supports_response=SupportsResponse.ONLY,
         )
         hass.data[SERVICE_REGISTRATION_KEY] = True
 
@@ -415,6 +470,7 @@ async def async_unload_entry(hass, config_entry):
             hass.services.async_remove(DOMAIN, "set_battery_cycles")
             hass.services.async_remove(DOMAIN, "get_efficiency")
             hass.services.async_remove(DOMAIN, "set_stored_energy_value")
+            hass.services.async_remove(DOMAIN, "simulate_history")
             hass.data.pop(SERVICE_REGISTRATION_KEY, None)
             hass.data.pop(DOMAIN, None)
 
@@ -454,10 +510,16 @@ class SimulatedBatteryHandle:
 
         return interpolate_efficiency(curve, power_level)
 
-    def __init__(self, config, hass, entry_id=None):
-        """Initialize the Battery."""
+    def __init__(self, config, hass, entry_id=None, *, detached=False):
+        """Initialize the Battery.
+
+        A ``detached`` handle never subscribes to Home Assistant events, so it
+        can be driven manually (for example to replay historical readings)
+        without affecting, or being affected by, live entities.
+        """
         self._hass = hass
         self._entry_id = entry_id
+        self._config = config
         self._date_recording_started = dt_util.now().isoformat()
         self._name = config[CONF_NAME]
         self._sensor_collection: list = []
@@ -556,6 +618,9 @@ class SimulatedBatteryHandle:
         }
         for input_details in self._inputs:
             self._sensors[input_details[SIMULATED_SENSOR]] = 0.0
+
+        if detached:
+            return
 
         async_at_start(self._hass, self.async_source_tracking)
 
@@ -1115,8 +1180,24 @@ class SimulatedBatteryHandle:
         """Return the configured minimum selectable SOC as a percentage."""
         return 100.0 * float(self._minimum_user_selectable_soc)
 
-    def update_battery(self, import_amount, export_amount, solar_amount=0.0):
-        """Update battery statistics based on the reading for Im- or Export."""
+    def update_battery(
+        self,
+        import_amount,
+        export_amount,
+        solar_amount=0.0,
+        *,
+        now=None,
+        import_tariff=_LIVE_TARIFF,
+        export_tariff=_LIVE_TARIFF,
+        notify=True,
+    ):
+        """Update battery statistics based on the reading for Im- or Export.
+
+        By default the interval ends now and tariffs come from live Home
+        Assistant state. ``now`` (a UTC timestamp) and the tariffs can be
+        supplied to replay a historical interval instead, and ``notify=False``
+        suppresses the entity update signal.
+        """
         amount_to_charge: float = 0.0
         amount_to_discharge: float = 0.0
         net_export: float = 0.0
@@ -1130,7 +1211,7 @@ class SimulatedBatteryHandle:
             Calculate maximum possible charge and discharge based on battery
             specifications and time since last discharge
         """
-        time_now = dt_util.utcnow().timestamp()
+        time_now = dt_util.utcnow().timestamp() if now is None else float(now)
         time_last_update = self._last_battery_update_time
         time_since_last_battery_update = time_now - time_last_update
 
@@ -1309,11 +1390,15 @@ class SimulatedBatteryHandle:
             net_import = import_amount - amount_to_discharge
             net_export = export_amount - amount_to_charge
 
-        current_import_tariff = self.get_tariff_information(
-            self._last_import_reading_sensor_data
+        current_import_tariff = (
+            self.get_tariff_information(self._last_import_reading_sensor_data)
+            if import_tariff is _LIVE_TARIFF
+            else import_tariff
         )
-        current_export_tariff = self.get_tariff_information(
-            self._last_export_reading_sensor_data
+        current_export_tariff = (
+            self.get_tariff_information(self._last_export_reading_sensor_data)
+            if export_tariff is _LIVE_TARIFF
+            else export_tariff
         )
 
         if current_import_tariff is not None:
@@ -1436,6 +1521,7 @@ class SimulatedBatteryHandle:
 
         self._last_battery_update_time = time_now
 
-        dispatcher_send(self._hass, f"{self._name}-{MESSAGE_TYPE_BATTERY_UPDATE}")
+        if notify:
+            dispatcher_send(self._hass, f"{self._name}-{MESSAGE_TYPE_BATTERY_UPDATE}")
 
         _LOGGER.debug("(%s) Battery update complete. New Charge level: (%s)", self._name, self._charge_state)

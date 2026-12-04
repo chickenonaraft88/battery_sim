@@ -246,6 +246,32 @@
           "description": "Totale geldwaarde die momenteel is toegewezen aan de energie die in de batterij is opgeslagen"
         }
       }
+    },
+    "simulate_history": {
+      "name": "Geschiedenis simuleren",
+      "description": "Speelt opgenomen energiestatistieken af met een kopie van deze gesimuleerde batterij en geeft de totalen terug. De live sensoren worden niet gewijzigd.",
+      "fields": {
+        "device_id": {
+          "name": "Doelbatterijapparaat",
+          "description": "Apparaat waarvan de configuratie wordt afgespeeld."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Begin van de te simuleren periode."
+        },
+        "end": {
+          "name": "Einde",
+          "description": "Einde van de te simuleren periode."
+        },
+        "starting_soc": {
+          "name": "Begin laadtoestand",
+          "description": "Begin laadtoestand in procent. Standaard de minimale laadtoestand."
+        },
+        "overrides": {
+          "name": "Overschrijvingen",
+          "description": "Optionele batterijinstellingen die worden gebruikt in plaats van die van het apparaat, bijvoorbeeld size_kwh, max_charge_rate_kw, max_discharge_rate_kw, charge_efficiency, discharge_efficiency, rated_battery_cycles, end_of_life_degradation, minimum_user_selectable_soc of nominal_inverter_power_kw. Al het andere komt van het apparaat."
+        }
+      }
     }
   }
 }

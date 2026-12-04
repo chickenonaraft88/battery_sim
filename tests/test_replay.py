@@ -1,0 +1,615 @@
+"""Tests for replaying historical energy statistics through a simulated battery."""
+from datetime import datetime, timezone
+
+import pytest
+
+from homeassistant.helpers import device_registry as dr
+
+from custom_components.battery_sim import SimulatedBatteryHandle
+from custom_components.battery_sim.const import DOMAIN
+from custom_components.battery_sim.const import (
+    CONF_BATTERY_CHARGE_EFFICIENCY,
+    CONF_BATTERY_DISCHARGE_EFFICIENCY,
+    CONF_BATTERY_MAX_CHARGE_RATE,
+    CONF_BATTERY_SIZE,
+    CONF_END_OF_LIFE_DEGRADATION,
+    CONF_MINIMUM_USER_SELECTABLE_SOC,
+)
+from custom_components.battery_sim.replay import (
+    OVERRIDABLE_OPTIONS,
+    ReplayError,
+    apply_overrides,
+    async_replay,
+    build_buckets,
+)
+
+from .common import (
+    EXPORT_SENSOR_ID,
+    IMPORT_SENSOR_ID,
+    SOLAR_SENSOR_ID,
+    EXPORT_TARIFF_SENSOR_ID,
+    IMPORT_TARIFF_SENSOR_ID,
+    base_config,
+    config_with_fixed_tariffs,
+    config_with_solar,
+    config_with_tariff_sensors,
+)
+
+IDS = [IMPORT_SENSOR_ID, EXPORT_SENSOR_ID]
+START = datetime(2024, 1, 1, tzinfo=timezone.utc)
+START_TS = START.timestamp()
+HOUR = 3600
+FIVE = 300
+
+
+def row(start, change):
+    return {"start": start, "end": start + HOUR, "change": change}
+
+
+def hourly_rows(import_changes, export_changes):
+    return {
+        IMPORT_SENSOR_ID: [
+            row(START_TS + i * HOUR, c) for i, c in enumerate(import_changes)
+        ],
+        EXPORT_SENSOR_ID: [
+            row(START_TS + i * HOUR, c) for i, c in enumerate(export_changes)
+        ],
+    }
+
+
+def five_rows(hour_index, import_change, export_change):
+    base = START_TS + hour_index * HOUR
+    return {
+        IMPORT_SENSOR_ID: [row(base + i * FIVE, import_change) for i in range(12)],
+        EXPORT_SENSOR_ID: [row(base + i * FIVE, export_change) for i in range(12)],
+    }
+
+
+def patch_fetch(monkeypatch, hourly=None, five=None):
+    """Replace the recorder lookup with fixed statistics."""
+
+    async def fake_fetch(hass, statistic_ids, start, end, period, types=None):
+        source = (hourly if period == "hour" else five) or {}
+        return {sid: rows for sid, rows in source.items() if sid in statistic_ids}
+
+    monkeypatch.setattr(
+        "custom_components.battery_sim.replay.async_fetch_statistics", fake_fetch
+    )
+
+
+class TestBuildBuckets:
+    def test_hourly_only(self):
+        buckets = build_buckets(IDS, hourly_rows([1.0, 0.0], [0.0, 2.0]), {})
+
+        assert [(b.start, b.seconds) for b in buckets] == [
+            (START_TS, HOUR),
+            (START_TS + HOUR, HOUR),
+        ]
+        assert buckets[0].values == {IMPORT_SENSOR_ID: 1.0, EXPORT_SENSOR_ID: 0.0}
+        assert buckets[1].values[EXPORT_SENSOR_ID] == 2.0
+
+    def test_complete_five_minute_data_is_preferred(self):
+        buckets = build_buckets(
+            IDS, hourly_rows([12.0], [0.0]), five_rows(0, 1.0, 0.0)
+        )
+
+        assert len(buckets) == 12
+        assert {b.seconds for b in buckets} == {FIVE}
+        assert sum(b.values[IMPORT_SENSOR_ID] for b in buckets) == pytest.approx(12.0)
+
+    def test_incomplete_five_minute_data_falls_back_to_hour(self):
+        five = five_rows(0, 1.0, 0.0)
+        five[EXPORT_SENSOR_ID] = five[EXPORT_SENSOR_ID][:11]  # one row missing
+
+        buckets = build_buckets(IDS, hourly_rows([12.0], [0.0]), five)
+
+        assert [(b.start, b.seconds) for b in buckets] == [(START_TS, HOUR)]
+
+    def test_hour_without_hourly_row_uses_partial_five_minute_rows(self):
+        five = five_rows(0, 1.0, 0.5)
+        for rows in five.values():
+            del rows[6:]
+
+        buckets = build_buckets(IDS, {}, five)
+
+        assert len(buckets) == 6
+        assert {b.seconds for b in buckets} == {FIVE}
+
+    def test_missing_values_count_as_zero_and_are_flagged(self):
+        hourly = hourly_rows([1.0], [0.0])
+        del hourly[EXPORT_SENSOR_ID]
+
+        (bucket,) = build_buckets(IDS, hourly, {})
+
+        assert bucket.values[EXPORT_SENSOR_ID] == 0.0
+        assert bucket.missing == {EXPORT_SENSOR_ID}
+
+    def test_negative_changes_are_clamped(self):
+        (bucket,) = build_buckets(IDS, hourly_rows([-1.0], [0.5]), {})
+
+        assert bucket.values[IMPORT_SENSOR_ID] == 0.0
+        assert bucket.values[EXPORT_SENSOR_ID] == 0.5
+
+
+async def replay(hass, config, monkeypatch, hourly=None, five=None, **kwargs):
+    patch_fetch(monkeypatch, hourly, five)
+    battery = SimulatedBatteryHandle(config, hass, detached=True)
+    return await async_replay(
+        hass,
+        battery,
+        kwargs.pop("start", START),
+        kwargs.pop("end", datetime(2024, 1, 2, tzinfo=timezone.utc)),
+        **kwargs,
+    )
+
+
+class TestReplay:
+    async def test_charge_then_discharge_with_fixed_tariffs(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            starting_soc=50,
+        )
+
+        assert result["success"] is True
+        assert result["buckets"] == {"5minute": 0, "hour": 2}
+        assert result["real_grid_import_kwh"] == pytest.approx(1.0)
+        assert result["real_grid_export_kwh"] == pytest.approx(2.0)
+        assert result["battery_energy_in_kwh"] == pytest.approx(2.0)
+        assert result["battery_energy_out_kwh"] == pytest.approx(1.0)
+        assert result["energy_saved_kwh"] == pytest.approx(1.0)
+        # 5.0 start, +2.0 * 0.8 charge efficiency, -1.0 / 0.9 discharge efficiency.
+        assert result["ending_charge_kwh"] == pytest.approx(
+            5.0 + 1.6 - 1.0 / 0.9, abs=1e-3
+        )
+        # Import tariff 0.30 saved on 1 kWh; export tariff 0.10 forgone on 2 kWh.
+        assert result["money_saved_on_imports"] == pytest.approx(0.30)
+        assert result["extra_money_earned_on_exports"] == pytest.approx(-0.20)
+        assert result["total_money_saved"] == pytest.approx(0.10)
+
+    async def test_without_tariffs_money_is_unavailable(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [2.0]),
+        )
+
+        assert result["total_money_saved"] is None
+        assert any("tariff" in note for note in result["notes"])
+
+    async def test_five_minute_buckets_are_reported(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [1.2]),
+            five=five_rows(0, 0.0, 0.1),
+        )
+
+        assert result["buckets"] == {"5minute": 12, "hour": 0}
+        assert not any("hourly" in note for note in result["notes"])
+
+    async def test_hourly_use_is_noted(self, hass, monkeypatch):
+        result = await replay(
+            hass, base_config(), monkeypatch, hourly=hourly_rows([0.0], [1.0])
+        )
+
+        assert any("hourly" in note for note in result["notes"])
+
+    async def test_starting_soc_defaults_to_minimum(self, hass, monkeypatch):
+        result = await replay(
+            hass, base_config(), monkeypatch, hourly=hourly_rows([0.0], [0.0])
+        )
+
+        assert result["starting_soc_percent"] == pytest.approx(
+            SimulatedBatteryHandle(
+                base_config(), hass, detached=True
+            ).minimum_user_selectable_soc_percentage
+        )
+
+    async def test_solar_statistics_are_used_for_the_charge_cap(
+        self, hass, monkeypatch
+    ):
+        hourly = hourly_rows([0.0], [2.0])
+        hourly[SOLAR_SENSOR_ID] = [row(START_TS, 0.5)]
+
+        result = await replay(
+            hass, config_with_solar(), monkeypatch, hourly=hourly, starting_soc=0
+        )
+
+        # Charging is capped by the 0.5 kWh of solar generated in the hour.
+        assert result["battery_energy_in_kwh"] == pytest.approx(0.5)
+
+    async def test_rejects_end_before_start(self, hass, monkeypatch):
+        with pytest.raises(ReplayError, match="after the start"):
+            await replay(
+                hass,
+                base_config(),
+                monkeypatch,
+                hourly=hourly_rows([0.0], [0.0]),
+                end=START,
+            )
+
+    async def test_rejects_future_start(self, hass, monkeypatch):
+        with pytest.raises(ReplayError, match="future"):
+            await replay(
+                hass,
+                base_config(),
+                monkeypatch,
+                hourly=hourly_rows([0.0], [0.0]),
+                start=datetime(2999, 1, 1, tzinfo=timezone.utc),
+                end=datetime(2999, 1, 2, tzinfo=timezone.utc),
+            )
+
+    async def test_missing_statistics_name_the_sensor(self, hass, monkeypatch):
+        hourly = hourly_rows([0.0], [1.0])
+        del hourly[EXPORT_SENSOR_ID]
+
+        with pytest.raises(ReplayError, match=EXPORT_SENSOR_ID):
+            await replay(hass, base_config(), monkeypatch, hourly=hourly)
+
+    async def test_no_statistics_at_all(self, hass, monkeypatch):
+        with pytest.raises(ReplayError, match="No long-term statistics"):
+            await replay(hass, base_config(), monkeypatch)
+
+
+def mean_rows(start_ts, means, seconds=HOUR):
+    return [
+        {"start": start_ts + i * seconds, "end": start_ts + (i + 1) * seconds, "mean": m}
+        for i, m in enumerate(means)
+    ]
+
+
+def with_tariffs(rows, import_means=None, export_means=None, seconds=HOUR):
+    rows = dict(rows)
+    if import_means is not None:
+        rows[IMPORT_TARIFF_SENSOR_ID] = mean_rows(START_TS, import_means, seconds)
+    if export_means is not None:
+        rows[EXPORT_TARIFF_SENSOR_ID] = mean_rows(START_TS, export_means, seconds)
+    return rows
+
+
+class TestTariffSensorHistory:
+    async def test_hourly_tariff_means_price_each_bucket(self, hass, monkeypatch):
+        hourly = with_tariffs(
+            hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            import_means=[0.30, 0.50],
+            export_means=[0.10, 0.10],
+        )
+
+        result = await replay(
+            hass, config_with_tariff_sensors(), monkeypatch, hourly=hourly, starting_soc=50
+        )
+
+        # Hour 0: 2 kWh of export forgone at 0.10. Hour 1: 1 kWh of import avoided
+        # at that hour's price of 0.50, not hour 0's 0.30.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(-0.20)
+        assert result["money_saved_on_imports"] == pytest.approx(0.50)
+        assert result["total_money_saved"] == pytest.approx(0.30)
+        assert any("mean per period" in note for note in result["notes"])
+
+    async def test_five_minute_tariff_rows_are_used_for_five_minute_buckets(
+        self, hass, monkeypatch
+    ):
+        hourly = hourly_rows([0.0], [1.2])
+        five = five_rows(0, 0.0, 0.1)
+        five[EXPORT_TARIFF_SENSOR_ID] = mean_rows(
+            START_TS, [0.10] * 6 + [0.20] * 6, FIVE
+        )
+        five[IMPORT_TARIFF_SENSOR_ID] = mean_rows(START_TS, [0.30] * 12, FIVE)
+
+        result = await replay(
+            hass,
+            config_with_tariff_sensors(),
+            monkeypatch,
+            hourly=hourly,
+            five=five,
+            starting_soc=0,
+        )
+
+        assert result["buckets"] == {"5minute": 12, "hour": 0}
+        # 0.1 kWh charged per bucket: 6 at 0.10 and 6 at 0.20 forgone.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(
+            -(0.1 * 0.10 * 6 + 0.1 * 0.20 * 6)
+        )
+
+    async def test_hourly_tariff_covers_five_minute_buckets(self, hass, monkeypatch):
+        hourly = with_tariffs(
+            hourly_rows([0.0], [1.2]), import_means=[0.30], export_means=[0.25]
+        )
+
+        result = await replay(
+            hass,
+            config_with_tariff_sensors(),
+            monkeypatch,
+            hourly=hourly,
+            five=five_rows(0, 0.0, 0.1),
+            starting_soc=0,
+        )
+
+        assert result["buckets"] == {"5minute": 12, "hour": 0}
+        assert result["extra_money_earned_on_exports"] == pytest.approx(-1.2 * 0.25)
+
+    async def test_tariff_sensor_without_statistics_is_refused(self, hass, monkeypatch):
+        with pytest.raises(ReplayError, match=EXPORT_TARIFF_SENSOR_ID) as err:
+            await replay(
+                hass,
+                config_with_tariff_sensors(),
+                monkeypatch,
+                hourly=with_tariffs(
+                    hourly_rows([0.0], [1.0]), import_means=[0.30]
+                ),
+            )
+
+        assert "state_class" in str(err.value)
+
+    async def test_buckets_without_a_tariff_are_counted_and_noted(
+        self, hass, monkeypatch
+    ):
+        # The export tariff has a value for hour 0 only, and a null for hour 1.
+        hourly = with_tariffs(
+            hourly_rows([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            import_means=[0.30, 0.30, 0.30],
+            export_means=[0.10, None],
+        )
+
+        result = await replay(
+            hass,
+            config_with_tariff_sensors(),
+            monkeypatch,
+            hourly=hourly,
+            starting_soc=0,
+            end=datetime(2024, 1, 1, 3, tzinfo=timezone.utc),
+        )
+
+        assert result["battery_energy_in_kwh"] == pytest.approx(3.0)
+        # Only hour 0 is priced.
+        assert result["extra_money_earned_on_exports"] == pytest.approx(-0.10)
+        assert any("2 bucket(s)" in note for note in result["notes"])
+
+    async def test_fixed_tariff_has_no_sensor_note(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [1.0]),
+        )
+
+        assert not any("mean per period" in note for note in result["notes"])
+
+
+class TestSimulateHistoryService:
+    @staticmethod
+    def _device_id(hass, entry):
+        device = dr.async_get(hass).async_get_device_by_identifier(
+            (DOMAIN, entry.entry_id), entry.entry_id
+        )
+        return device.id
+
+    async def test_returns_totals_and_leaves_live_battery_untouched(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0, 1.0], [2.0, 0.0]))
+        live_charge = handle._charge_state
+        live_sensors = dict(handle._sensors)
+
+        response = await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": self._device_id(hass, entry),
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+                "starting_soc": 50,
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+        assert response["success"] is True
+        assert response["battery"] == handle.name
+        assert response["total_money_saved"] == pytest.approx(0.10)
+        assert handle._charge_state == live_charge
+        assert handle._sensors == live_sensors
+
+    async def test_replay_error_is_returned_not_raised(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch)
+
+        response = await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": self._device_id(hass, entry),
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+        assert response["success"] is False
+        assert "No long-term statistics" in response["error"]
+
+    async def test_unknown_device(self, hass, setup_battery):
+        await setup_battery()
+
+        response = await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": "no-such-device",
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+        assert response["success"] is False
+
+
+class TestApplyOverrides:
+    def test_no_overrides_returns_an_equal_copy(self):
+        config = base_config()
+
+        effective = apply_overrides(config, None)
+
+        assert effective == config
+        assert effective is not config
+        assert effective["input_list"] is not config["input_list"]
+
+    def test_overrides_are_applied_without_changing_the_original(self):
+        config = base_config()
+        original = base_config()
+
+        effective = apply_overrides(
+            config,
+            {
+                CONF_BATTERY_SIZE: "13.5",
+                CONF_BATTERY_MAX_CHARGE_RATE: 3,
+                CONF_BATTERY_CHARGE_EFFICIENCY: "0:0.88, 5:0.95",
+                CONF_BATTERY_DISCHARGE_EFFICIENCY: 0.96,
+                CONF_END_OF_LIFE_DEGRADATION: 0.7,
+                CONF_MINIMUM_USER_SELECTABLE_SOC: 0.1,
+            },
+        )
+
+        assert effective[CONF_BATTERY_SIZE] == 13.5
+        assert effective[CONF_BATTERY_MAX_CHARGE_RATE] == 3.0
+        assert effective[CONF_BATTERY_CHARGE_EFFICIENCY] == "0:0.88, 5:0.95"
+        assert effective[CONF_BATTERY_DISCHARGE_EFFICIENCY] == 0.96
+        assert effective[CONF_END_OF_LIFE_DEGRADATION] == 0.7
+        assert effective[CONF_MINIMUM_USER_SELECTABLE_SOC] == 0.1
+        assert config == original
+
+    def test_unknown_option_lists_the_supported_ones(self):
+        with pytest.raises(ReplayError) as err:
+            apply_overrides(base_config(), {"import_sensor": "sensor.other"})
+
+        message = str(err.value)
+        assert "import_sensor" in message
+        assert all(option in message for option in OVERRIDABLE_OPTIONS)
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({CONF_BATTERY_SIZE: 0}, "greater than 0"),
+            ({CONF_BATTERY_SIZE: -5}, "greater than 0"),
+            ({CONF_BATTERY_SIZE: "big"}, "must be a number"),
+            ({CONF_BATTERY_SIZE: True}, "must be a number"),
+            ({CONF_BATTERY_SIZE: None}, "must be a number"),
+            ({CONF_MINIMUM_USER_SELECTABLE_SOC: 1}, "fraction"),
+            ({CONF_MINIMUM_USER_SELECTABLE_SOC: -0.1}, "fraction"),
+            ({CONF_END_OF_LIFE_DEGRADATION: 0}, "fraction"),
+            ({CONF_END_OF_LIFE_DEGRADATION: 1.5}, "fraction"),
+            ({CONF_BATTERY_CHARGE_EFFICIENCY: 1.5}, "not valid"),
+            ({CONF_BATTERY_DISCHARGE_EFFICIENCY: "high"}, "not valid"),
+            ({CONF_BATTERY_DISCHARGE_EFFICIENCY: None}, "not valid"),
+        ],
+    )
+    def test_invalid_values_are_rejected(self, overrides, message):
+        with pytest.raises(ReplayError, match=message):
+            apply_overrides(base_config(), overrides)
+
+
+class TestSimulateHistoryOverrides:
+    @staticmethod
+    async def _call(hass, entry, **extra):
+        device = dr.async_get(hass).async_get_device_by_identifier(
+            (DOMAIN, entry.entry_id), entry.entry_id
+        )
+        return await hass.services.async_call(
+            DOMAIN,
+            "simulate_history",
+            {
+                "device_id": device.id,
+                "start": "2024-01-01 00:00:00+00:00",
+                "end": "2024-01-02 00:00:00+00:00",
+                "starting_soc": 0,
+                **extra,
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+    async def test_charge_rate_override_limits_what_is_stored(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0], [2.0]))
+
+        baseline = await self._call(hass, entry)
+        limited = await self._call(
+            hass, entry, overrides={CONF_BATTERY_MAX_CHARGE_RATE: 1.0}
+        )
+
+        assert baseline["battery_energy_in_kwh"] == pytest.approx(2.0)
+        assert limited["battery_energy_in_kwh"] == pytest.approx(1.0)
+        assert baseline["overrides"] == {}
+        assert limited["overrides"] == {CONF_BATTERY_MAX_CHARGE_RATE: 1.0}
+        assert limited["configuration"][CONF_BATTERY_MAX_CHARGE_RATE] == 1.0
+
+    async def test_size_and_efficiency_overrides_change_the_result(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0], [2.0]))
+
+        result = await self._call(
+            hass,
+            entry,
+            overrides={
+                CONF_BATTERY_SIZE: 20,
+                CONF_BATTERY_CHARGE_EFFICIENCY: 1.0,
+            },
+        )
+
+        # With a lossless charge, all 2 kWh ends up stored.
+        assert result["ending_charge_kwh"] == pytest.approx(2.0)
+        assert result["configuration"][CONF_BATTERY_SIZE] == 20.0
+
+    async def test_overrides_do_not_touch_the_device_or_live_battery(
+        self, hass, setup_battery, monkeypatch
+    ):
+        config = config_with_fixed_tariffs()
+        entry, handle = await setup_battery(config)
+        patch_fetch(monkeypatch, hourly_rows([0.0], [2.0]))
+        stored_config = dict(handle._config)
+        live_charge = handle._charge_state
+        live_size = handle._battery_size
+
+        await self._call(hass, entry, overrides={CONF_BATTERY_SIZE: 50})
+
+        assert handle._config == stored_config
+        assert handle._battery_size == live_size
+        assert handle._charge_state == live_charge
+        assert dict(entry.data) == config
+
+    async def test_invalid_override_is_returned_as_an_error(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([0.0], [2.0]))
+
+        response = await self._call(hass, entry, overrides={CONF_BATTERY_SIZE: -1})
+
+        assert response["success"] is False
+        assert CONF_BATTERY_SIZE in response["error"]
+
+    async def test_unsupported_override_is_returned_as_an_error(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([0.0], [2.0]))
+
+        response = await self._call(hass, entry, overrides={"name": "other"})
+
+        assert response["success"] is False
+        assert "Unsupported" in response["error"]

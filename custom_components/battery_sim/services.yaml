@@ -94,3 +94,44 @@ set_stored_energy_value:
         number:
           mode: box
           step: 0.01
+
+simulate_history:
+  name: battery_sim.simulate_history.name
+  description: battery_sim.simulate_history.description
+  fields:
+    device_id:
+      name: battery_sim.simulate_history.fields.device_id.name
+      description: battery_sim.simulate_history.fields.device_id.description
+      required: true
+      selector:
+        device:
+          integration: battery_sim
+    start:
+      name: battery_sim.simulate_history.fields.start.name
+      description: battery_sim.simulate_history.fields.start.description
+      required: true
+      selector:
+        datetime:
+    end:
+      name: battery_sim.simulate_history.fields.end.name
+      description: battery_sim.simulate_history.fields.end.description
+      required: true
+      selector:
+        datetime:
+    starting_soc:
+      name: battery_sim.simulate_history.fields.starting_soc.name
+      description: battery_sim.simulate_history.fields.starting_soc.description
+      required: false
+      selector:
+        number:
+          mode: box
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+    overrides:
+      name: battery_sim.simulate_history.fields.overrides.name
+      description: battery_sim.simulate_history.fields.overrides.description
+      required: false
+      selector:
+        object:
