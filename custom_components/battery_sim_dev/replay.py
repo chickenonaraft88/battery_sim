@@ -54,7 +54,7 @@ from .const import (
 from .helpers import parse_efficiency_curve
 from .octopus import OctopusError, RatePeriod, async_fetch_unit_rates
 from .planner import PlanInputs
-from .strategy import OptimalStrategy, Strategy
+from .strategy import ForecastStrategy, OptimalStrategy, Strategy
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -521,7 +521,7 @@ async def async_replay(
     starting_soc: float | None = None,
     import_tariff_code: str | None = None,
     export_tariff_code: str | None = None,
-    strategy: Strategy | OptimalStrategy | None = None,
+    strategy: Strategy | OptimalStrategy | ForecastStrategy | None = None,
     trace: bool = False,
     hourly_buckets: str = HOURLY_KEEP,
     five_minute_data: bool = True,
@@ -625,13 +625,13 @@ async def async_replay(
             "the device or through export_tariff_code."
         )
     if (
-        isinstance(strategy, OptimalStrategy)
+        isinstance(strategy, (OptimalStrategy, ForecastStrategy))
         and not import_tariffs.configured
         and not export_tariffs.configured
     ):
         raise ReplayError(
-            "The optimal planner needs a tariff to optimise, either on the device "
-            "or through import_tariff_code or export_tariff_code."
+            f"The {strategy.planner} planner needs a tariff to optimise, either on "
+            "the device or through import_tariff_code or export_tariff_code."
         )
 
     flows = [
@@ -654,6 +654,7 @@ async def async_replay(
         export_price=np.array(
             [np.nan if price[1] is None else price[1] for price in prices], dtype=float
         ),
+        starts=np.array([bucket.start for bucket in buckets], dtype=float),
     )
     if strategy is not None:
         await hass.async_add_executor_job(
@@ -686,9 +687,14 @@ async def async_replay(
             local_hour = dt_util.as_local(
                 dt_util.utc_from_timestamp(bucket.start)
             ).hour
-            battery._battery_mode = strategy.choose(
-                index, local_hour, battery, export_tariff
-            )
+            if getattr(strategy, "runs_in_executor", False):
+                battery._battery_mode = await hass.async_add_executor_job(
+                    strategy.choose, index, local_hour, battery, export_tariff
+                )
+            else:
+                battery._battery_mode = strategy.choose(
+                    index, local_hour, battery, export_tariff
+                )
         mode = battery._battery_mode
         energy_in_before = battery._sensors[ATTR_ENERGY_BATTERY_IN]
         energy_out_before = battery._sensors[ATTR_ENERGY_BATTERY_OUT]
@@ -808,6 +814,30 @@ async def async_replay(
             "The plan uses the battery's capacity at the start; degradation during "
             "the period is still applied by the replay itself."
         )
+    elif isinstance(strategy, ForecastStrategy):
+        horizon = (
+            "every price, as if all were published in advance"
+            if strategy.publish_hour is None
+            else "only the prices published by then (the next day's from "
+            f"{strategy.publish_hour}:00, to 23:00)"
+        )
+        usage = (
+            "the actual house usage, as if it were forecast perfectly"
+            if strategy.usage == "actual"
+            else "house usage forecast as the average of the same half-hour on the "
+            f"previous {strategy.history_days} day(s)"
+        )
+        notes.append(
+            f"The forecast planner re-planned every {strategy.replan_minutes} "
+            f"minutes ({strategy.replans} times) using {horizon} and {usage}. "
+            "The battery then ran on the actual usage."
+        )
+        if strategy.usage != "actual":
+            notes.append(
+                "Usage before the start of the period is not loaded, so the "
+                "first days are forecast from fewer days, and the very first "
+                "from none."
+            )
     elif strategy is not None:
         notes.append(
             "Control follows the strategy's time and price rules only. A planner's "
@@ -877,7 +907,9 @@ async def async_replay(
                 "nothing to total_money_saved_with_stored_energy."
             )
 
-    if wear_cost_p is None and isinstance(strategy, OptimalStrategy):
+    if wear_cost_p is None and isinstance(
+        strategy, (OptimalStrategy, ForecastStrategy)
+    ):
         wear_cost_p = strategy.cycle_cost_p
     wear = None
     if wear_cost_p is not None and has_tariff:

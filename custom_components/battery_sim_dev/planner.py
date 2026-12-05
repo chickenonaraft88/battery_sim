@@ -107,6 +107,8 @@ class PlanInputs:
     solar: np.ndarray
     import_price: np.ndarray
     export_price: np.ndarray
+    # Bucket start times (Unix seconds); only the forecast planner needs them.
+    starts: np.ndarray | None = None
 
 
 def efficiency(curve: tuple[tuple[float, float], ...], power_kw):

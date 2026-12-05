@@ -1,6 +1,7 @@
 {
   "domain": "battery_sim_dev",
   "name": "Home Battery Simulation (dev)",
+  "after_dependencies": ["recorder"],
   "codeowners": ["@hif2k1", "@dewi-ny-je"],
   "config_flow": true,
   "documentation": "https://github.com/hif2k1/battery_sim/",
@@ -8,5 +9,5 @@
   "issue_tracker": "https://github.com/hif2k1/battery_sim/issues",
   "quality_scale": "internal",
   "requirements": [],
-  "version": "2.9.2b6"
+  "version": "2.9.2b7"
 }

@@ -1,11 +1,14 @@
 """Control strategies for a replayed battery.
 
-Two planners are available, chosen with the ``planner`` option:
+Three planners are available, chosen with the ``planner`` option:
 
 * ``timetable`` (the default): fixed time and price rules, below.
 * ``optimal``: the hindsight-optimal control found by ``planner.Plan``. It
   knows every price and every bucket's energy flows in advance, so its result
   is a ceiling on what any controller could have earned.
+* ``forecast``: a Predbat-style planner. It re-plans every half hour with the
+  same optimisation, but only over the prices published by then and with
+  house usage forecast from the previous days (see ``forecast``).
 
 The timetable rules follow the same order as a typical "battery sim strategy"
 automation, evaluated once per replay bucket:
@@ -26,6 +29,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import math
+
 import numpy as np
 
 from .const import (
@@ -36,11 +41,13 @@ from .const import (
     OVERRIDE_CHARGING,
     PAUSE_BATTERY,
 )
+from .forecast import UsageHistory, prices_known_until
 from .planner import BatteryModel, Plan, PlanInputs, PlannerError, efficiency
 
 TIMETABLE = "timetable"
 OPTIMAL = "optimal"
-PLANNERS = (TIMETABLE, OPTIMAL)
+FORECAST = "forecast"
+PLANNERS = (TIMETABLE, OPTIMAL, FORECAST)
 
 # Cosy Octopus: cheap 04:00-07:00, 13:00-16:00 and 22:00-00:00, peak 16:00-19:00.
 DEFAULT_CHARGE_HOURS = (4, 5, 6, 13, 14, 15, 22, 23)
@@ -62,7 +69,22 @@ OPTIMAL_OPTIONS = (
     "cycle_cost_p",
     "soc_step_kwh",
 )
+FORECAST_OPTIONS = (
+    *OPTIMAL_OPTIONS,
+    "usage",
+    "history_days",
+    "publish_hour",
+    "replan_minutes",
+)
 DEFAULT_SOC_STEP_KWH = 0.1
+USAGE_HISTORY = "history"
+USAGE_ACTUAL = "actual"
+USAGE_CHOICES = (USAGE_HISTORY, USAGE_ACTUAL)
+# The middle of the 4-8p range that did best across likely true wear costs.
+DEFAULT_FORECAST_CYCLE_COST_P = 6.0
+DEFAULT_HISTORY_DAYS = 7
+DEFAULT_PUBLISH_HOUR = 16
+DEFAULT_REPLAN_MINUTES = 30
 
 
 class StrategyError(Exception):
@@ -222,6 +244,137 @@ class OptimalStrategy:
         return described
 
 
+class ForecastStrategy:
+    """Re-plan as a live controller would, from what it could have known."""
+
+    planner = FORECAST
+    needs_export_tariff = False
+    # Each re-plan is an optimisation: run choose() in an executor.
+    runs_in_executor = True
+
+    def __init__(
+        self,
+        min_soc: float | None,
+        cycle_cost_p: float,
+        soc_step_kwh: float,
+        usage: str,
+        history_days: int,
+        publish_hour: int | None,
+        replan_minutes: int,
+    ) -> None:
+        self.min_soc = min_soc
+        self.cycle_cost_p = cycle_cost_p
+        self.soc_step_kwh = soc_step_kwh
+        self.usage = usage
+        self.history_days = history_days
+        self.publish_hour = publish_hour
+        self.replan_minutes = replan_minutes
+        self.model: BatteryModel | None = None
+        self.inputs: PlanInputs | None = None
+        self.ends: np.ndarray | None = None
+        self.history: UsageHistory | None = None
+        self.plan: Plan | None = None
+        self.plan_from = 0
+        self.next_replan = -math.inf
+        self.replans = 0
+
+    def prepare(self, battery, inputs: PlanInputs, start_charge_kwh: float) -> None:
+        """Keep the inputs; plans are made as the replay reaches each re-plan."""
+        if inputs.starts is None:
+            raise StrategyError("The forecast planner needs bucket start times.")
+        if self.min_soc is not None:
+            battery._minimum_soc = max(float(battery._minimum_soc), self.min_soc)
+        self.model = BatteryModel.from_battery(battery)
+        self.inputs = inputs
+        self.ends = inputs.starts + inputs.seconds
+        if self.usage == USAGE_HISTORY:
+            self.history = UsageHistory(
+                inputs.starts,
+                inputs.seconds,
+                inputs.imports - inputs.exports,
+                inputs.solar,
+                self.history_days,
+            )
+
+    def _replan(self, index: int, now: float, charge_kwh: float) -> None:
+        inputs = self.inputs
+        step = self.replan_minutes * 60
+        self.next_replan = (math.floor(now / step) + 1) * step
+        until = prices_known_until(now, self.publish_hour)
+        last = max(int(np.searchsorted(self.ends, until, side="right")), index + 1)
+        window = slice(index, last)
+        seconds = inputs.seconds[window]
+        if self.history is not None:
+            net, solar = self.history.forecast(now, inputs.starts[window], seconds)
+            imports = np.maximum(net, 0.0)
+            exports = np.maximum(-net, 0.0)
+        else:
+            imports = inputs.imports[window]
+            exports = inputs.exports[window]
+            solar = inputs.solar[window]
+        horizon = PlanInputs(
+            seconds=seconds,
+            imports=imports,
+            exports=exports,
+            solar=np.maximum(solar, 0.0),
+            import_price=inputs.import_price[window],
+            export_price=inputs.export_price[window],
+            starts=inputs.starts[window],
+        )
+        try:
+            self.plan = Plan(
+                self.model,
+                horizon,
+                charge_kwh,
+                leftover_value(self.model, horizon),
+                self.cycle_cost_p,
+                self.soc_step_kwh,
+            )
+        except PlannerError as err:
+            raise StrategyError(str(err)) from err
+        self.plan_from = index
+        self.replans += 1
+
+    def choose(
+        self, index: int, local_hour: int, battery, export_price: float | None
+    ) -> str:
+        """Return the mode for a bucket, re-planning when one is due."""
+        assert self.inputs is not None, "prepare() must run first"
+        now = float(self.inputs.starts[index])
+        charge = float(battery._charge_state)
+        if self.plan is None or now >= self.next_replan:
+            self._replan(index, now, charge)
+        offset = index - self.plan_from
+        if offset >= len(self.plan.inputs.seconds):
+            # The plan ran out (the next bucket starts after a gap): re-plan.
+            self._replan(index, now, charge)
+            offset = 0
+        return self.plan.choose(offset, charge)
+
+    def stored_value(self, index: int, charge_kwh: float) -> float | None:
+        """Value in pence of one more stored kWh after a bucket, per the plan."""
+        if self.plan is None:
+            return None
+        offset = index - self.plan_from
+        if not 0 <= offset < len(self.plan.inputs.seconds):
+            return None
+        return self.plan.stored_value(offset, charge_kwh)
+
+    def describe(self) -> dict[str, Any]:
+        """Return the strategy as plain data for a response."""
+        return {
+            "planner": FORECAST,
+            "min_soc": self.min_soc,
+            "cycle_cost_p": self.cycle_cost_p,
+            "soc_step_kwh": self.soc_step_kwh,
+            "usage": self.usage,
+            "history_days": self.history_days,
+            "publish_hour": self.publish_hour,
+            "replan_minutes": self.replan_minutes,
+            "replans": self.replans,
+        }
+
+
 def leftover_value(model: BatteryModel, inputs: PlanInputs) -> float:
     """Planning value of one stored kWh at the end of the replay.
 
@@ -257,7 +410,51 @@ def _unknown_options(raw: Mapping[str, Any], supported: tuple[str, ...], planner
         )
 
 
-def _parse_optimal(raw: Mapping[str, Any]) -> OptimalStrategy:
+def _whole(option: str, value: Any, low: int, high: int) -> int:
+    number = _number(option, value)
+    if not number.is_integer() or not low <= number <= high:
+        raise StrategyError(f"{option} must be a whole number from {low} to {high}.")
+    return int(number)
+
+
+def _parse_forecast(raw: Mapping[str, Any]) -> ForecastStrategy:
+    _unknown_options(raw, FORECAST_OPTIONS, FORECAST)
+    base = _parse_optimal(
+        {
+            option: raw[option]
+            for option in OPTIMAL_OPTIONS
+            if option in raw
+        },
+        default_cycle_cost_p=DEFAULT_FORECAST_CYCLE_COST_P,
+    )
+    usage = raw.get("usage", USAGE_HISTORY)
+    if usage not in USAGE_CHOICES:
+        raise StrategyError("usage must be one of: " + ", ".join(USAGE_CHOICES) + ".")
+    history_days = _whole(
+        "history_days", raw.get("history_days", DEFAULT_HISTORY_DAYS), 1, 28
+    )
+    publish_hour = raw.get("publish_hour", DEFAULT_PUBLISH_HOUR)
+    if publish_hour is not None:
+        publish_hour = _whole("publish_hour", publish_hour, 0, 23)
+    replan_minutes = _whole(
+        "replan_minutes", raw.get("replan_minutes", DEFAULT_REPLAN_MINUTES), 5, 1440
+    )
+    if replan_minutes % 5:
+        raise StrategyError("replan_minutes must be a multiple of 5.")
+    return ForecastStrategy(
+        base.min_soc,
+        base.cycle_cost_p,
+        base.soc_step_kwh,
+        usage,
+        history_days,
+        publish_hour,
+        replan_minutes,
+    )
+
+
+def _parse_optimal(
+    raw: Mapping[str, Any], default_cycle_cost_p: float = 0.0
+) -> OptimalStrategy:
     _unknown_options(raw, OPTIMAL_OPTIONS, OPTIMAL)
 
     min_soc = raw.get("min_soc")
@@ -266,7 +463,7 @@ def _parse_optimal(raw: Mapping[str, Any]) -> OptimalStrategy:
         if not 0 <= min_soc <= 100:
             raise StrategyError("min_soc must be a percentage from 0 to 100.")
 
-    cycle_cost_p = _number("cycle_cost_p", raw.get("cycle_cost_p", 0))
+    cycle_cost_p = _number("cycle_cost_p", raw.get("cycle_cost_p", default_cycle_cost_p))
     if cycle_cost_p < 0:
         raise StrategyError("cycle_cost_p must be 0 or more.")
 
@@ -277,7 +474,9 @@ def _parse_optimal(raw: Mapping[str, Any]) -> OptimalStrategy:
     return OptimalStrategy(min_soc, cycle_cost_p, soc_step_kwh)
 
 
-def parse_strategy(raw: Mapping[str, Any] | None) -> Strategy | OptimalStrategy:
+def parse_strategy(
+    raw: Mapping[str, Any] | None,
+) -> Strategy | OptimalStrategy | ForecastStrategy:
     """Build a strategy from user supplied options, filling in the defaults."""
     raw = dict(raw or {})
     planner = raw.pop("planner", TIMETABLE)
@@ -285,6 +484,8 @@ def parse_strategy(raw: Mapping[str, Any] | None) -> Strategy | OptimalStrategy:
         raise StrategyError("planner must be one of: " + ", ".join(PLANNERS) + ".")
     if planner == OPTIMAL:
         return _parse_optimal(raw)
+    if planner == FORECAST:
+        return _parse_forecast(raw)
     _unknown_options(raw, STRATEGY_OPTIONS, TIMETABLE)
 
     charge_hours = _hours("charge_hours", raw.get("charge_hours", DEFAULT_CHARGE_HOURS))
