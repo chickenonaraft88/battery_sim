@@ -6,8 +6,11 @@ Two things limit a real planner such as Predbat, and both are modelled here:
   forecasts them from history: for each half-hour, the average of the same
   half-hour on the previous few days, using only data recorded before the
   moment it plans.
-* **Prices.** It only knows the prices published so far. Octopus publishes the
-  next day's Agile prices (a day runs 23:00 to 23:00 UK time) at about 16:00.
+* **Prices.** It only knows the dynamic prices published so far. Octopus
+  publishes the next day's Agile prices (a day runs 23:00 to 23:00 UK time) at
+  about 16:00. Like Predbat, the planner fills the rest of its look-ahead by
+  repeating the last published day. Fixed tariffs such as Cosy are known in
+  full.
 """
 
 from __future__ import annotations
@@ -20,7 +23,8 @@ import numpy as np
 from homeassistant.util import dt as dt_util
 
 SLOT_SECONDS = 1800
-SLOTS_PER_DAY = 24 * 3600 // SLOT_SECONDS
+DAY_SECONDS = 24 * 3600
+SLOTS_PER_DAY = DAY_SECONDS // SLOT_SECONDS
 # Octopus Agile days run from 23:00 to 23:00 UK time.
 PRICE_DAY_END_HOUR = 23
 # How many extra days back to look when a day in the history is missing.
@@ -116,3 +120,30 @@ def prices_known_until(now: float, publish_hour: int | None) -> float:
     if local >= day_end or local.hour >= publish_hour:
         day_end += timedelta(days=1)
     return day_end.timestamp()
+
+
+def repeat_published(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    prices: np.ndarray,
+    window: slice,
+    known_until: float,
+) -> np.ndarray:
+    """Prices for ``window`` as seen when only those up to ``known_until`` exist.
+
+    A price not yet published is replaced by the one a whole number of days
+    earlier that was published, as Predbat does. Where there is none (before
+    the replay starts, or in a gap) the price is unknown (``nan``).
+    """
+    seen = np.array(prices[window], dtype=float)
+    window_ends = ends[window]
+    unpublished = window_ends > known_until
+    if not unpublished.any():
+        return seen
+    window_starts = starts[window][unpublished]
+    days_back = np.ceil((window_ends[unpublished] - known_until) / DAY_SECONDS)
+    middle = (window_starts + window_ends[unpublished]) / 2 - days_back * DAY_SECONDS
+    source = np.searchsorted(starts, middle, side="right") - 1
+    found = (source >= 0) & (middle < ends[np.maximum(source, 0)])
+    seen[unpublished] = np.where(found, prices[np.maximum(source, 0)], np.nan)
+    return seen

@@ -656,6 +656,8 @@ async def async_replay(
         ),
         starts=np.array([bucket.start for bucket in buckets], dtype=float),
     )
+    if isinstance(strategy, ForecastStrategy):
+        strategy.resolve_dynamic(import_tariff_code, export_tariff_code)
     if strategy is not None:
         await hass.async_add_executor_job(
             strategy.prepare, battery, inputs, starting_charge_state
@@ -815,12 +817,20 @@ async def async_replay(
             "the period is still applied by the replay itself."
         )
     elif isinstance(strategy, ForecastStrategy):
-        horizon = (
-            "every price, as if all were published in advance"
-            if strategy.publish_hour is None
-            else "only the prices published by then (the next day's from "
-            f"{strategy.publish_hour}:00, to 23:00)"
-        )
+        dynamic = {
+            "import": "import prices",
+            "export": "export prices",
+            "both": "import and export prices",
+        }.get(strategy.dynamic_sides)
+        if strategy.publish_hour is None or dynamic is None:
+            horizon = "every price in it, as if all were known in advance"
+        else:
+            horizon = (
+                f"{dynamic} only as published by then (the next day's from "
+                f"{strategy.publish_hour}:00, to 23:00), with the rest repeating "
+                "the last published day"
+            )
+        horizon = f"a {strategy.plan_hours}-hour look-ahead with {horizon}"
         usage = (
             "the actual house usage, as if it were forecast perfectly"
             if strategy.usage == "actual"

@@ -41,7 +41,7 @@ from .const import (
     OVERRIDE_CHARGING,
     PAUSE_BATTERY,
 )
-from .forecast import UsageHistory, prices_known_until
+from .forecast import UsageHistory, prices_known_until, repeat_published
 from .planner import BatteryModel, Plan, PlanInputs, PlannerError, efficiency
 
 TIMETABLE = "timetable"
@@ -75,6 +75,8 @@ FORECAST_OPTIONS = (
     "history_days",
     "publish_hour",
     "replan_minutes",
+    "plan_hours",
+    "dynamic_prices",
 )
 DEFAULT_SOC_STEP_KWH = 0.1
 USAGE_HISTORY = "history"
@@ -85,6 +87,23 @@ DEFAULT_FORECAST_CYCLE_COST_P = 6.0
 DEFAULT_HISTORY_DAYS = 7
 DEFAULT_PUBLISH_HOUR = 16
 DEFAULT_REPLAN_MINUTES = 30
+# Predbat's default look-ahead.
+DEFAULT_PLAN_HOURS = 48
+DYNAMIC_AUTO = "auto"
+DYNAMIC_SIDES = {
+    "import": (True, False),
+    "export": (False, True),
+    "both": (True, True),
+    "none": (False, False),
+}
+DYNAMIC_CHOICES = (DYNAMIC_AUTO, *DYNAMIC_SIDES)
+# Octopus tariffs whose prices are published a day ahead.
+DYNAMIC_TARIFF_MARKERS = ("AGILE",)
+
+
+def is_dynamic_tariff(code: str | None) -> bool:
+    """Whether an Octopus tariff code is one published a day at a time."""
+    return bool(code) and any(m in code.upper() for m in DYNAMIC_TARIFF_MARKERS)
 
 
 class StrategyError(Exception):
@@ -261,6 +280,8 @@ class ForecastStrategy:
         history_days: int,
         publish_hour: int | None,
         replan_minutes: int,
+        plan_hours: int = DEFAULT_PLAN_HOURS,
+        dynamic_prices: str = DYNAMIC_AUTO,
     ) -> None:
         self.min_soc = min_soc
         self.cycle_cost_p = cycle_cost_p
@@ -269,6 +290,13 @@ class ForecastStrategy:
         self.history_days = history_days
         self.publish_hour = publish_hour
         self.replan_minutes = replan_minutes
+        self.plan_hours = plan_hours
+        self.dynamic_prices = dynamic_prices
+        # Until resolve_dynamic() is told the tariffs, assume both are dynamic.
+        self.import_dynamic, self.export_dynamic = DYNAMIC_SIDES.get(
+            dynamic_prices, (True, True)
+        )
+        self.dynamic_resolved = dynamic_prices != DYNAMIC_AUTO
         self.model: BatteryModel | None = None
         self.inputs: PlanInputs | None = None
         self.ends: np.ndarray | None = None
@@ -277,6 +305,23 @@ class ForecastStrategy:
         self.plan_from = 0
         self.next_replan = -math.inf
         self.replans = 0
+
+    def resolve_dynamic(
+        self, import_tariff_code: str | None, export_tariff_code: str | None
+    ) -> None:
+        """With dynamic_prices auto, treat Agile tariff codes as day-ahead."""
+        if self.dynamic_prices == DYNAMIC_AUTO:
+            self.import_dynamic = is_dynamic_tariff(import_tariff_code)
+            self.export_dynamic = is_dynamic_tariff(export_tariff_code)
+            self.dynamic_resolved = True
+
+    @property
+    def dynamic_sides(self) -> str:
+        """Which prices are published a day at a time, as an option value."""
+        for name, sides in DYNAMIC_SIDES.items():
+            if sides == (self.import_dynamic, self.export_dynamic):
+                return name
+        return "none"  # pragma: no cover - every pair is listed
 
     def prepare(self, battery, inputs: PlanInputs, start_charge_kwh: float) -> None:
         """Keep the inputs; plans are made as the replay reaches each re-plan."""
@@ -300,9 +345,18 @@ class ForecastStrategy:
         inputs = self.inputs
         step = self.replan_minutes * 60
         self.next_replan = (math.floor(now / step) + 1) * step
-        until = prices_known_until(now, self.publish_hour)
-        last = max(int(np.searchsorted(self.ends, until, side="right")), index + 1)
+        horizon_end = now + self.plan_hours * 3600
+        last = max(
+            int(np.searchsorted(self.ends, horizon_end, side="right")), index + 1
+        )
         window = slice(index, last)
+        until = prices_known_until(now, self.publish_hour)
+
+        def prices(values, dynamic):
+            if dynamic:
+                return repeat_published(inputs.starts, self.ends, values, window, until)
+            return values[window]
+
         seconds = inputs.seconds[window]
         if self.history is not None:
             net, solar = self.history.forecast(now, inputs.starts[window], seconds)
@@ -317,8 +371,8 @@ class ForecastStrategy:
             imports=imports,
             exports=exports,
             solar=np.maximum(solar, 0.0),
-            import_price=inputs.import_price[window],
-            export_price=inputs.export_price[window],
+            import_price=prices(inputs.import_price, self.import_dynamic),
+            export_price=prices(inputs.export_price, self.export_dynamic),
             starts=inputs.starts[window],
         )
         try:
@@ -371,6 +425,10 @@ class ForecastStrategy:
             "history_days": self.history_days,
             "publish_hour": self.publish_hour,
             "replan_minutes": self.replan_minutes,
+            "plan_hours": self.plan_hours,
+            "dynamic_prices": (
+                self.dynamic_sides if self.dynamic_resolved else self.dynamic_prices
+            ),
             "replans": self.replans,
         }
 
@@ -441,6 +499,12 @@ def _parse_forecast(raw: Mapping[str, Any]) -> ForecastStrategy:
     )
     if replan_minutes % 5:
         raise StrategyError("replan_minutes must be a multiple of 5.")
+    plan_hours = _whole("plan_hours", raw.get("plan_hours", DEFAULT_PLAN_HOURS), 1, 168)
+    dynamic_prices = raw.get("dynamic_prices", DYNAMIC_AUTO)
+    if dynamic_prices not in DYNAMIC_CHOICES:
+        raise StrategyError(
+            "dynamic_prices must be one of: " + ", ".join(DYNAMIC_CHOICES) + "."
+        )
     return ForecastStrategy(
         base.min_soc,
         base.cycle_cost_p,
@@ -449,6 +513,8 @@ def _parse_forecast(raw: Mapping[str, Any]) -> ForecastStrategy:
         history_days,
         publish_hour,
         replan_minutes,
+        plan_hours,
+        dynamic_prices,
     )
 
 

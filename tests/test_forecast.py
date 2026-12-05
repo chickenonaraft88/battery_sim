@@ -9,6 +9,7 @@ from custom_components.battery_sim_dev.const import OVERRIDE_CHARGING
 from custom_components.battery_sim_dev.forecast import (
     UsageHistory,
     prices_known_until,
+    repeat_published,
 )
 from custom_components.battery_sim_dev.planner import PlanInputs
 from custom_components.battery_sim_dev.replay import ReplayError, async_replay
@@ -16,6 +17,7 @@ from custom_components.battery_sim_dev.strategy import (
     FORECAST_OPTIONS,
     ForecastStrategy,
     StrategyError,
+    is_dynamic_tariff,
     parse_strategy,
 )
 
@@ -163,6 +165,8 @@ class TestParseForecast:
             "history_days": 7,
             "publish_hour": 16,
             "replan_minutes": 30,
+            "plan_hours": 48,
+            "dynamic_prices": "auto",
             "replans": 0,
         }
 
@@ -177,6 +181,8 @@ class TestParseForecast:
                 "history_days": 3,
                 "publish_hour": None,
                 "replan_minutes": 60,
+                "plan_hours": 24,
+                "dynamic_prices": "both",
             }
         )
 
@@ -187,6 +193,8 @@ class TestParseForecast:
         assert described["history_days"] == 3
         assert described["publish_hour"] is None
         assert described["replan_minutes"] == 60
+        assert described["plan_hours"] == 24
+        assert described["dynamic_prices"] == "both"
 
     def test_unknown_options_list_the_supported_ones(self):
         with pytest.raises(StrategyError) as err:
@@ -206,6 +214,8 @@ class TestParseForecast:
             ({"replan_minutes": 7}, "multiple of 5"),
             ({"replan_minutes": 0}, "5 to 1440"),
             ({"cycle_cost_p": -1}, "0 or more"),
+            ({"plan_hours": 0}, "1 to 168"),
+            ({"dynamic_prices": "agile"}, "dynamic_prices must be one of"),
         ],
     )
     def test_invalid_options_are_rejected(self, raw, message):
@@ -214,7 +224,7 @@ class TestParseForecast:
 
 
 def two_days(import_price, export_price):
-    count = 96
+    count = len(import_price)
     starts = START_TS + np.arange(count) * HALF
     return PlanInputs(
         seconds=np.full(count, float(HALF)),
@@ -230,20 +240,113 @@ def two_days(import_price, export_price):
 def prepared(hass, raw, inputs, soc_kwh=1.0):
     battery = SimulatedBatteryHandle(config_with_fixed_tariffs(), hass, detached=True)
     battery._charge_state = soc_kwh
-    strategy = parse_strategy({"planner": "forecast", "usage": "actual", **raw})
+    strategy = parse_strategy(
+        {"planner": "forecast", "usage": "actual", "dynamic_prices": "export", **raw}
+    )
     strategy.prepare(battery, inputs, soc_kwh)
     return strategy, battery
 
 
+class TestRepeatPublished:
+    def test_nothing_unpublished_is_unchanged(self):
+        starts = START_TS + np.arange(4) * HALF
+        prices = np.array([1.0, 2.0, 3.0, 4.0])
+
+        seen = repeat_published(starts, starts + HALF, prices, slice(1, 4), np.inf)
+
+        assert list(seen) == [2.0, 3.0, 4.0]
+
+    def test_unknown_without_an_earlier_day(self):
+        starts = START_TS + np.arange(4) * HALF
+        prices = np.array([1.0, 2.0, 3.0, 4.0])
+
+        seen = repeat_published(
+            starts, starts + HALF, prices, slice(0, 4), START_TS + 2 * HALF
+        )
+
+        assert seen[:2] == pytest.approx([1.0, 2.0])
+        assert np.isnan(seen[2:]).all()
+
+    def test_looks_back_whole_days_until_published(self):
+        starts = START_TS + np.arange(48 * 3) * HALF
+        prices = np.arange(48 * 3, dtype=float)
+        known_until = START_TS + 10 * HALF
+
+        seen = repeat_published(
+            starts, starts + HALF, prices, slice(48 * 2 + 5, 48 * 2 + 6), known_until
+        )
+
+        # Day 3 slot 5 -> day 2 slot 5 is still unpublished -> day 1 slot 5.
+        assert list(seen) == [5.0]
+
+
+class TestDynamicTariffs:
+    @pytest.mark.parametrize(
+        ("code", "dynamic"),
+        [
+            ("E-1R-AGILE-OUTGOING-19-05-13-A", True),
+            ("E-1R-AGILE-24-10-01-A", True),
+            ("E-1R-COSY-22-12-08-A", False),
+            (None, False),
+        ],
+    )
+    def test_agile_codes_are_dynamic(self, code, dynamic):
+        assert is_dynamic_tariff(code) is dynamic
+
+    def test_auto_follows_the_tariff_codes(self):
+        strategy = parse_strategy({"planner": "forecast"})
+
+        strategy.resolve_dynamic("E-1R-COSY-22-12-08-A", "E-1R-AGILE-OUTGOING-19-05-13-A")
+
+        assert (strategy.import_dynamic, strategy.export_dynamic) == (False, True)
+        assert strategy.describe()["dynamic_prices"] == "export"
+
+    def test_an_explicit_choice_is_kept(self):
+        strategy = parse_strategy({"planner": "forecast", "dynamic_prices": "none"})
+
+        strategy.resolve_dynamic(None, "E-1R-AGILE-OUTGOING-19-05-13-A")
+
+        assert strategy.export_dynamic is False
+
+
 class TestForecastStrategy:
-    async def test_plans_only_over_published_prices(self, hass, london):
-        strategy, battery = prepared(hass, {}, two_days([30.0] * 96, [5.0] * 96))
+    async def test_plans_over_the_look_ahead(self, hass, london):
+        strategy, battery = prepared(
+            hass, {"plan_hours": 24}, two_days([30.0] * 96, [5.0] * 96)
+        )
 
         strategy.choose(0, 0, battery, None)
-        assert len(strategy.plan.inputs.seconds) == 46  # to 23:00 today
-        strategy.choose(32, 16, battery, None)
-        assert len(strategy.plan.inputs.seconds) == 96 - 32 - 2  # to 23:00 tomorrow
+        assert len(strategy.plan.inputs.seconds) == 48
+        strategy.choose(80, 16, battery, None)
+        assert len(strategy.plan.inputs.seconds) == 16  # the data ends first
         assert strategy.replans == 2
+
+    async def test_unpublished_export_prices_repeat_the_last_day(self, hass, london):
+        import_price = list(np.arange(144.0))
+        export_price = list(np.arange(144.0) + 1000)
+        strategy, battery = prepared(hass, {}, two_days(import_price, export_price))
+
+        strategy.choose(50, 1, battery, None)  # 01:00 on day 2
+        horizon = strategy.plan.inputs
+
+        # Exports are known to 23:00 tonight (index 94), then repeat the day
+        # before; imports (a fixed tariff here) are known throughout.
+        assert horizon.export_price[94 - 50 - 1] == 1093.0
+        assert horizon.export_price[94 - 50] == 1094.0 - 48
+        # 23:30 on day 3 is two days on from the last published day.
+        assert horizon.export_price[-1] == 1143.0 - 96
+        assert list(horizon.import_price) == import_price[50:144]
+
+    async def test_dynamic_imports_can_be_limited_too(self, hass, london):
+        prices = list(np.arange(144.0))
+        strategy, battery = prepared(
+            hass, {"dynamic_prices": "import"}, two_days(prices, prices)
+        )
+
+        strategy.choose(50, 1, battery, None)
+
+        assert strategy.plan.inputs.import_price[94 - 50] == 94.0 - 48
+        assert strategy.plan.inputs.export_price[94 - 50] == 94.0
 
     async def test_replans_on_the_half_hour(self, hass, london):
         strategy, battery = prepared(
@@ -270,7 +373,9 @@ class TestForecastStrategy:
         assert live.choose(4, 2, battery, None) != OVERRIDE_CHARGING
 
     async def test_stored_value_is_reported_inside_the_plan(self, hass, london):
-        strategy, battery = prepared(hass, {}, two_days([30.0] * 96, [5.0] * 96))
+        strategy, battery = prepared(
+            hass, {"plan_hours": 24}, two_days([30.0] * 96, [5.0] * 96)
+        )
 
         assert strategy.stored_value(0, 1.0) is None
         strategy.choose(0, 0, battery, None)
@@ -335,6 +440,9 @@ class TestReplayWithForecastPlanner:
         assert result["strategy"]["planner"] == "forecast"
         # 96 half-hours, re-planned on every one of them.
         assert result["strategy"]["replans"] == 96
+        # No Agile tariff code, so every price counts as known.
+        assert result["strategy"]["dynamic_prices"] == "none"
+        assert any("48-hour look-ahead with every price" in n for n in result["notes"])
         assert result["wear"]["wear_cost_p"] == 6.0
         assert any("re-planned every 30 minutes" in n for n in result["notes"])
         assert any("fewer days" in n for n in result["notes"])
