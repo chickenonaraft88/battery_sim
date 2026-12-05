@@ -157,6 +157,8 @@ def collect_used_paths() -> set[tuple[str, ...]]:
             "export_tariff_code",
             "strategy",
             "trace",
+            "hourly_buckets",
+            "five_minute_data",
         ),
     }
     for svc, fields in services.items():

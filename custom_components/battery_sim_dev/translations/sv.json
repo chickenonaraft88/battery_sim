@@ -281,11 +281,19 @@
         },
         "strategy": {
           "name": "Strategi",
-          "description": "Styrregler för uppspelningen. Utelämna den för att köra i standardläge hela tiden. Alternativ: charge_hours (lokala timmar med tvingad laddning), discharge_hours (lokala timmar med tvingad urladdning), discharge_min_soc (procent, urladdning endast över detta), export_above_p (tvinga urladdning när exportpriset är minst så många pence) och default_mode (default_mode, discharge_only, charge_only eller pause_battery). En tom strategi använder Cosy Octopus tidsschema."
+          "description": "Styrregler för uppspelningen. Utelämna den för att köra i standardläge hela tiden. Alternativ: charge_hours (lokala timmar med tvingad laddning), discharge_hours (lokala timmar med tvingad urladdning), discharge_min_soc (procent, urladdning endast över detta), export_above_p (tvinga urladdning när exportpriset är minst så många pence) och default_mode (default_mode, discharge_only, charge_only eller pause_battery). En tom strategi använder Cosy Octopus tidsschema. Sätt planner till optimal för bästa möjliga styrning i efterhand (alla priser och den faktiska förbrukningen är kända i förväg), med alternativen min_soc (golv i procent), cycle_cost_p (pence per urladdad kWh), end_value_p (pence per kWh för förändringen i lagrad energi, som standard det genomsnittliga importpriset) och soc_step_kwh (planeringsupplösning, standard 0,1)."
         },
         "trace": {
           "name": "Spårning",
           "description": "Lägger till en rad per intervall i svaret, med läge, laddningsnivå, flyttad energi, priser och pengar för intervallet. Användbart för att förstå ett resultat. Håll perioden kort, eftersom en rad läggs till för varje intervall."
+        },
+        "hourly_buckets": {
+          "name": "Timintervall",
+          "description": "Hur timmar som bara har timstatistik spelas upp: split (standard) delar varje timmes energi lika på två halvtimmar så att var och en prissätts med sitt eget halvtimmespris; keep spelar upp hela timmen till genomsnittspriset."
+        },
+        "five_minute_data": {
+          "name": "Använd 5-minutersdata",
+          "description": "Stäng av för att ignorera 5-minutersstatistiken och använda timvärden genomgående. Genom att jämföra båda körningarna över en nyligen passerad period ser du hur mycket timdata ändrar resultatet."
         }
       }
     }

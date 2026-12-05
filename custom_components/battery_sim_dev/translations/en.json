@@ -281,11 +281,19 @@
         },
         "strategy": {
           "name": "Strategy",
-          "description": "Control rules for the replay. Omit it to run in the default mode throughout. Options: charge_hours (local hours to force charge), discharge_hours (local hours to force discharge), discharge_min_soc (percent, discharge only above this), export_above_p (force discharge when the export price is at least this many pence) and default_mode (default_mode, discharge_only, charge_only or pause_battery). An empty strategy uses the Cosy Octopus timetable."
+          "description": "Control rules for the replay. Omit it to run in the default mode throughout. Options: charge_hours (local hours to force charge), discharge_hours (local hours to force discharge), discharge_min_soc (percent, discharge only above this), export_above_p (force discharge when the export price is at least this many pence) and default_mode (default_mode, discharge_only, charge_only or pause_battery). An empty strategy uses the Cosy Octopus timetable. Set planner to optimal for the best control possible with hindsight (every price and the actual usage known in advance), with the options min_soc (percent floor), cycle_cost_p (pence per kWh discharged), end_value_p (pence per kWh for the change in stored energy, defaulting to the average import price) and soc_step_kwh (planning resolution, default 0.1)."
         },
         "trace": {
           "name": "Trace",
           "description": "Include one line per bucket in the response, showing the mode used, state of charge, energy moved, prices and money for that bucket. Useful for finding out why a run gave the result it did. Keep the period short, as it adds a line for every bucket."
+        },
+        "hourly_buckets": {
+          "name": "Hourly buckets",
+          "description": "How to replay hours that only have hourly statistics: split (the default) shares each hour's energy equally between two half-hours so each is priced with its own half-hourly rate; keep replays the whole hour at the average price."
+        },
+        "five_minute_data": {
+          "name": "Use 5-minute data",
+          "description": "Turn off to ignore the 5-minute statistics and use hourly ones throughout. Comparing the two runs over a recent period shows how much hourly data changes the result."
         }
       }
     }

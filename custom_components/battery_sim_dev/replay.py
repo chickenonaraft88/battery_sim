@@ -18,6 +18,8 @@ from datetime import datetime, timedelta
 import logging
 from typing import Any
 
+import numpy as np
+
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
@@ -50,13 +52,20 @@ from .const import (
 
 from .helpers import parse_efficiency_curve
 from .octopus import OctopusError, RatePeriod, async_fetch_unit_rates
-from .strategy import Strategy
+from .planner import PlanInputs
+from .strategy import OptimalStrategy, Strategy, average_price
 
 _LOGGER = logging.getLogger(__name__)
 
 HOUR_SECONDS = 3600
 FIVE_MINUTE_SECONDS = 300
 FIVE_MINUTE_BUCKETS_PER_HOUR = HOUR_SECONDS // FIVE_MINUTE_SECONDS
+HALF_HOUR_SECONDS = 1800
+# How hourly buckets are replayed: split into two half-hours (so half-hourly
+# prices apply to each half) or kept whole.
+HOURLY_SPLIT = "split"
+HOURLY_KEEP = "keep"
+HOURLY_BUCKET_CHOICES = (HOURLY_SPLIT, HOURLY_KEEP)
 # Give the event loop a chance to run every this many simulated buckets.
 YIELD_EVERY = 500
 
@@ -225,6 +234,31 @@ def build_buckets(
         else:
             buckets.append(_make(hour_start, HOUR_SECONDS, hourly_index[hour_start]))
     return buckets
+
+
+def split_hourly_buckets(buckets: list[Bucket]) -> list[Bucket]:
+    """Split every hourly bucket into two half-hours with half the energy each.
+
+    The recorder does not say how energy was spread within the hour, so it is
+    shared equally. What this gains is that each half is priced with its own
+    half-hourly rate, instead of the average of the two.
+    """
+    split: list[Bucket] = []
+    for bucket in buckets:
+        if bucket.seconds != HOUR_SECONDS:
+            split.append(bucket)
+            continue
+        half = {sid: value / 2 for sid, value in bucket.values.items()}
+        split.extend(
+            Bucket(
+                start=bucket.start + offset,
+                seconds=HALF_HOUR_SECONDS,
+                values=dict(half),
+                missing=set(bucket.missing),
+            )
+            for offset in (0, HALF_HOUR_SECONDS)
+        )
+    return split
 
 
 async def async_fetch_statistics(
@@ -402,7 +436,7 @@ async def _async_octopus_tariff(
 TRACE_COLUMNS = (
     "local_time mode soc_after_percent real_import_kwh real_export_kwh "
     "battery_in_kwh battery_out_kwh import_price_p export_price_p "
-    "import_money_p export_money_p"
+    "import_money_p export_money_p stored_kwh_value_p"
 )
 
 
@@ -418,6 +452,7 @@ def _trace_row(
     export_price: float | None,
     import_money: float,
     export_money: float,
+    stored_value: float | None = None,
 ) -> str:
     """Return one bucket as a compact line, in TRACE_COLUMNS order."""
 
@@ -438,6 +473,7 @@ def _trace_row(
             number(export_price),
             number(import_money),
             number(export_money),
+            number(stored_value),
         )
     )
 
@@ -450,13 +486,22 @@ async def async_replay(
     starting_soc: float | None = None,
     import_tariff_code: str | None = None,
     export_tariff_code: str | None = None,
-    strategy: Strategy | None = None,
+    strategy: Strategy | OptimalStrategy | None = None,
     trace: bool = False,
+    hourly_buckets: str = HOURLY_KEEP,
+    five_minute_data: bool = True,
 ) -> dict[str, Any]:
     """Run historical statistics through ``battery`` and return the totals.
 
     ``battery`` must be a detached ``SimulatedBatteryHandle``; it is modified.
+    ``hourly_buckets`` is ``split`` or ``keep`` (see ``split_hourly_buckets``).
+    With ``five_minute_data`` off, only hourly statistics are used, which shows
+    how much hourly data changes a result.
     """
+    if hourly_buckets not in HOURLY_BUCKET_CHOICES:
+        raise ReplayError(
+            "hourly_buckets must be one of: " + ", ".join(HOURLY_BUCKET_CHOICES) + "."
+        )
     start = dt_util.as_utc(start)
     end = dt_util.as_utc(end)
     if end <= start:
@@ -474,8 +519,10 @@ async def async_replay(
         statistic_ids.append(solar_id)
 
     hourly = await async_fetch_statistics(hass, statistic_ids, start, end, "hour")
-    five_minute = await async_fetch_statistics(
-        hass, statistic_ids, start, end, "5minute"
+    five_minute = (
+        await async_fetch_statistics(hass, statistic_ids, start, end, "5minute")
+        if five_minute_data
+        else {}
     )
 
     absent = [
@@ -494,6 +541,10 @@ async def async_replay(
     buckets = build_buckets(statistic_ids, hourly, five_minute)
     if not buckets:
         raise ReplayError("No statistics were found in the requested period.")
+    five_minute_count = sum(1 for b in buckets if b.seconds == FIVE_MINUTE_SECONDS)
+    hourly_count = len(buckets) - five_minute_count
+    if hourly_buckets == HOURLY_SPLIT:
+        buckets = split_hourly_buckets(buckets)
 
     # Starting state. The usable energy starts at the minimum SoC unless asked.
     if starting_soc is None:
@@ -524,36 +575,64 @@ async def async_replay(
 
     if (
         strategy is not None
-        and strategy.export_above_p is not None
+        and strategy.needs_export_tariff
         and not export_tariffs.configured
     ):
         raise ReplayError(
             "The strategy option export_above_p needs an export tariff, either on "
             "the device or through export_tariff_code."
         )
+    if (
+        isinstance(strategy, OptimalStrategy)
+        and not import_tariffs.configured
+        and not export_tariffs.configured
+    ):
+        raise ReplayError(
+            "The optimal planner needs a tariff to optimise, either on the device "
+            "or through import_tariff_code or export_tariff_code."
+        )
+
+    flows = [
+        (
+            sum(bucket.values[sid] for sid in import_ids),
+            sum(bucket.values[sid] for sid in export_ids),
+            bucket.values[solar_id] if solar_id else 0.0,
+        )
+        for bucket in buckets
+    ]
+    prices = [(import_tariffs.at(bucket), export_tariffs.at(bucket)) for bucket in buckets]
+    inputs = PlanInputs(
+        seconds=np.array([bucket.seconds for bucket in buckets], dtype=float),
+        imports=np.array([flow[0] for flow in flows], dtype=float),
+        exports=np.array([flow[1] for flow in flows], dtype=float),
+        solar=np.array([flow[2] for flow in flows], dtype=float),
+        import_price=np.array(
+            [np.nan if price[0] is None else price[0] for price in prices], dtype=float
+        ),
+        export_price=np.array(
+            [np.nan if price[1] is None else price[1] for price in prices], dtype=float
+        ),
+    )
+    if strategy is not None:
+        await hass.async_add_executor_job(
+            strategy.prepare, battery, inputs, starting_charge_state
+        )
 
     real_import = real_export = 0.0
-    five_minute_count = hourly_count = bucket_gaps = 0
+    bucket_gaps = 0
     import_tariff_gaps = export_tariff_gaps = 0
     by_mode: dict[str, dict[str, float]] = {}
     trace_rows: list[str] = []
     by_month: dict[str, dict[str, float]] = {}
 
     for index, bucket in enumerate(buckets):
-        import_amount = sum(bucket.values[sid] for sid in import_ids)
-        export_amount = sum(bucket.values[sid] for sid in export_ids)
-        solar_amount = bucket.values[solar_id] if solar_id else 0.0
+        import_amount, export_amount, solar_amount = flows[index]
         real_import += import_amount
         real_export += export_amount
-        if bucket.seconds == FIVE_MINUTE_SECONDS:
-            five_minute_count += 1
-        else:
-            hourly_count += 1
         if bucket.missing:
             bucket_gaps += 1
 
-        import_tariff = import_tariffs.at(bucket)
-        export_tariff = export_tariffs.at(bucket)
+        import_tariff, export_tariff = prices[index]
         if import_tariffs.configured and import_tariff is None:
             import_tariff_gaps += 1
         if export_tariffs.configured and export_tariff is None:
@@ -565,8 +644,8 @@ async def async_replay(
             local_hour = dt_util.as_local(
                 dt_util.utc_from_timestamp(bucket.start)
             ).hour
-            battery._battery_mode = strategy.mode_for(
-                local_hour, battery.charge_percentage, export_tariff
+            battery._battery_mode = strategy.choose(
+                index, local_hour, battery, export_tariff
             )
         mode = battery._battery_mode
         energy_in_before = battery._sensors[ATTR_ENERGY_BATTERY_IN]
@@ -638,6 +717,11 @@ async def async_replay(
                     export_tariff,
                     battery._sensors[ATTR_MONEY_SAVED_IMPORT] - money_import_before,
                     battery._sensors[ATTR_MONEY_SAVED_EXPORT] - money_export_before,
+                    (
+                        strategy.stored_value(index, float(battery._charge_state))
+                        if strategy is not None
+                        else None
+                    ),
                 )
             )
         if index % YIELD_EVERY == YIELD_EVERY - 1:
@@ -672,13 +756,29 @@ async def async_replay(
                 f"The {label} prices come from the Octopus tariff {code}, in pence "
                 "per kWh including VAT, so money figures are in pence."
             )
-    if strategy is not None:
+    if isinstance(strategy, OptimalStrategy):
+        notes.append(
+            "The optimal planner knew every price and the actual house usage in "
+            "advance, so this is a ceiling on what any controller could have "
+            "earned, not what a real planner such as Predbat would have earned."
+        )
+        notes.append(
+            "The plan uses the battery's capacity at the start; degradation during "
+            "the period is still applied by the replay itself."
+        )
+    elif strategy is not None:
         notes.append(
             "Control follows the strategy's time and price rules only. A planner's "
             "own decisions (such as Predbat's status or grid events) are not "
             "available historically, so they are not replayed."
         )
-    if hourly_count and (import_tariff_code or export_tariff_code):
+    if hourly_count and hourly_buckets == HOURLY_SPLIT:
+        notes.append(
+            "Each hourly bucket was split into two half-hours with half the energy "
+            "in each, so each half is priced with its own rate. How usage was "
+            "spread within the hour is not known."
+        )
+    elif hourly_count and (import_tariff_code or export_tariff_code):
         notes.append(
             "Hourly buckets are priced with the average of the half-hourly rates "
             "inside them, which is approximate when usage was uneven within the hour."
@@ -694,6 +794,25 @@ async def async_replay(
             "and were treated as zero for that sensor."
         )
 
+    # Energy left in (or taken from) the battery is worth something: value the
+    # change at the end-of-period price, so short runs that end fuller or
+    # emptier than they started are comparable.
+    if isinstance(strategy, OptimalStrategy):
+        end_value_p = strategy.resolved_end_value_p
+    else:
+        end_value_p = average_price(inputs.import_price, inputs.seconds)
+    stored_change = float(battery._charge_state) - starting_charge_state
+    end_of_period = None
+    if has_import_tariff:
+        end_of_period = {
+            "stored_energy_change_kwh": round(stored_change, 4),
+            "value_per_kwh": round(end_value_p, 4),
+            "stored_energy_value": round(stored_change * end_value_p, 4),
+            "total_money_saved_with_stored_energy": round(
+                sensors[ATTR_MONEY_SAVED] + stored_change * end_value_p, 4
+            ),
+        }
+
     result = {
         "success": True,
         "battery": battery.name,
@@ -704,6 +823,8 @@ async def async_replay(
             dt_util.utc_from_timestamp(buckets[-1].start + buckets[-1].seconds)
         ).isoformat(),
         "buckets": {"5minute": five_minute_count, "hour": hourly_count},
+        "hourly_buckets": hourly_buckets,
+        "five_minute_data": five_minute_data,
         "starting_soc_percent": round(starting_soc, 2),
         "ending_soc_percent": battery.charge_percentage,
         "starting_charge_kwh": round(starting_charge_state, 4),
@@ -721,6 +842,7 @@ async def async_replay(
         "extra_money_earned_on_exports": (
             round(sensors[ATTR_MONEY_SAVED_EXPORT], 4) if has_export_tariff else None
         ),
+        "end_of_period": end_of_period,
         "strategy": strategy.describe() if strategy is not None else None,
         "by_mode": {
             mode: {

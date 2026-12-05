@@ -1,6 +1,13 @@
-"""Time and price based control rules for a replayed battery.
+"""Control strategies for a replayed battery.
 
-The rules follow the same order as a typical "battery sim strategy"
+Two planners are available, chosen with the ``planner`` option:
+
+* ``timetable`` (the default): fixed time and price rules, below.
+* ``optimal``: the hindsight-optimal control found by ``planner.Plan``. It
+  knows every price and every bucket's energy flows in advance, so its result
+  is a ceiling on what any controller could have earned.
+
+The timetable rules follow the same order as a typical "battery sim strategy"
 automation, evaluated once per replay bucket:
 
 1. If an export price threshold is set and the export price is at or above it,
@@ -19,6 +26,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from .const import (
     CHARGE_ONLY,
     DEFAULT_MODE,
@@ -27,6 +36,11 @@ from .const import (
     OVERRIDE_CHARGING,
     PAUSE_BATTERY,
 )
+from .planner import BatteryModel, Plan, PlanInputs, PlannerError
+
+TIMETABLE = "timetable"
+OPTIMAL = "optimal"
+PLANNERS = (TIMETABLE, OPTIMAL)
 
 # Cosy Octopus: cheap 04:00-07:00, 13:00-16:00 and 22:00-00:00, peak 16:00-19:00.
 DEFAULT_CHARGE_HOURS = (4, 5, 6, 13, 14, 15, 22, 23)
@@ -43,6 +57,13 @@ STRATEGY_OPTIONS = (
     "export_above_p",
     "default_mode",
 )
+OPTIMAL_OPTIONS = (
+    "min_soc",
+    "cycle_cost_p",
+    "end_value_p",
+    "soc_step_kwh",
+)
+DEFAULT_SOC_STEP_KWH = 0.1
 
 
 class StrategyError(Exception):
@@ -87,6 +108,26 @@ class Strategy:
     export_above_p: float | None
     default_mode: str
 
+    planner = TIMETABLE
+
+    @property
+    def needs_export_tariff(self) -> bool:
+        """Whether the rules read the export price."""
+        return self.export_above_p is not None
+
+    def prepare(self, battery, inputs: PlanInputs, start_charge_kwh: float) -> None:
+        """Nothing to prepare: the rules only look at the current bucket."""
+
+    def choose(
+        self, index: int, local_hour: int, battery, export_price: float | None
+    ) -> str:
+        """Return the mode for a replay bucket."""
+        return self.mode_for(local_hour, battery.charge_percentage, export_price)
+
+    def stored_value(self, index: int, charge_kwh: float) -> float | None:
+        """The rules do not value stored energy."""
+        return None
+
     def mode_for(
         self, local_hour: int, soc_percent: float, export_price: float | None
     ) -> str:
@@ -106,6 +147,7 @@ class Strategy:
     def describe(self) -> dict[str, Any]:
         """Return the strategy as plain data for a response."""
         return {
+            "planner": TIMETABLE,
             "charge_hours": sorted(self.charge_hours),
             "discharge_hours": sorted(self.discharge_hours),
             "discharge_min_soc": self.discharge_min_soc,
@@ -114,18 +156,135 @@ class Strategy:
         }
 
 
-def parse_strategy(raw: Mapping[str, Any] | None) -> Strategy:
-    """Build a strategy from user supplied options, filling in the defaults."""
-    raw = dict(raw or {})
-    unknown = sorted(set(raw) - set(STRATEGY_OPTIONS))
+class OptimalStrategy:
+    """Hindsight-optimal control: the most the battery could have earned."""
+
+    planner = OPTIMAL
+    needs_export_tariff = False
+
+    def __init__(
+        self,
+        min_soc: float | None,
+        cycle_cost_p: float,
+        end_value_p: float | None,
+        soc_step_kwh: float,
+    ) -> None:
+        self.min_soc = min_soc
+        self.cycle_cost_p = cycle_cost_p
+        self.end_value_p = end_value_p
+        self.soc_step_kwh = soc_step_kwh
+        self.plan: Plan | None = None
+        self.resolved_end_value_p: float | None = None
+
+    def prepare(self, battery, inputs: PlanInputs, start_charge_kwh: float) -> None:
+        """Solve the whole replay window. CPU bound: run it in an executor."""
+        if self.min_soc is not None:
+            # A hard floor: the replayed battery itself will not go below it.
+            battery._minimum_soc = max(float(battery._minimum_soc), self.min_soc)
+        end_value = self.end_value_p
+        if end_value is None:
+            end_value = average_price(inputs.import_price, inputs.seconds)
+        self.resolved_end_value_p = end_value
+        try:
+            self.plan = Plan(
+                BatteryModel.from_battery(battery),
+                inputs,
+                start_charge_kwh,
+                end_value,
+                self.cycle_cost_p,
+                self.soc_step_kwh,
+            )
+        except PlannerError as err:
+            raise StrategyError(str(err)) from err
+
+    def choose(
+        self, index: int, local_hour: int, battery, export_price: float | None
+    ) -> str:
+        """Return the best mode for a bucket at the battery's actual charge."""
+        assert self.plan is not None, "prepare() must run first"
+        return self.plan.choose(index, float(battery._charge_state))
+
+    def stored_value(self, index: int, charge_kwh: float) -> float | None:
+        """Value in pence of one more stored kWh after a bucket."""
+        if self.plan is None:
+            return None
+        return self.plan.stored_value(index, charge_kwh)
+
+    def describe(self) -> dict[str, Any]:
+        """Return the strategy as plain data for a response."""
+        described: dict[str, Any] = {
+            "planner": OPTIMAL,
+            "min_soc": self.min_soc,
+            "cycle_cost_p": self.cycle_cost_p,
+            "end_value_p": (
+                None
+                if self.resolved_end_value_p is None
+                else round(self.resolved_end_value_p, 4)
+            ),
+            "soc_step_kwh": self.soc_step_kwh,
+        }
+        if self.plan is not None:
+            described["planned_total_with_end_value"] = round(
+                self.plan.planned_value, 4
+            )
+        return described
+
+
+def average_price(prices: np.ndarray, seconds: np.ndarray) -> float:
+    """Time-weighted average of the known prices, or 0 when none are known."""
+    known = ~np.isnan(prices)
+    if not known.any():
+        return 0.0
+    return float(np.average(prices[known], weights=seconds[known]))
+
+
+def _unknown_options(raw: Mapping[str, Any], supported: tuple[str, ...], planner: str):
+    unknown = sorted(set(raw) - set(supported))
     if unknown:
         raise StrategyError(
-            "Unsupported strategy option(s): "
+            "Unsupported strategy option(s) for the "
+            + planner
+            + " planner: "
             + ", ".join(unknown)
-            + ". Supported options: "
-            + ", ".join(STRATEGY_OPTIONS)
+            + ". Supported options: planner, "
+            + ", ".join(supported)
             + "."
         )
+
+
+def _parse_optimal(raw: Mapping[str, Any]) -> OptimalStrategy:
+    _unknown_options(raw, OPTIMAL_OPTIONS, OPTIMAL)
+
+    min_soc = raw.get("min_soc")
+    if min_soc is not None:
+        min_soc = _number("min_soc", min_soc)
+        if not 0 <= min_soc <= 100:
+            raise StrategyError("min_soc must be a percentage from 0 to 100.")
+
+    cycle_cost_p = _number("cycle_cost_p", raw.get("cycle_cost_p", 0))
+    if cycle_cost_p < 0:
+        raise StrategyError("cycle_cost_p must be 0 or more.")
+
+    end_value_p = raw.get("end_value_p")
+    if end_value_p is not None:
+        end_value_p = _number("end_value_p", end_value_p)
+
+    soc_step_kwh = _number("soc_step_kwh", raw.get("soc_step_kwh", DEFAULT_SOC_STEP_KWH))
+    if not 0.01 <= soc_step_kwh <= 5:
+        raise StrategyError("soc_step_kwh must be from 0.01 to 5.")
+
+    return OptimalStrategy(min_soc, cycle_cost_p, end_value_p, soc_step_kwh)
+
+
+def parse_strategy(raw: Mapping[str, Any] | None) -> Strategy | OptimalStrategy:
+    """Build a strategy from user supplied options, filling in the defaults."""
+    raw = dict(raw or {})
+    planner = raw.pop("planner", TIMETABLE)
+    if planner not in PLANNERS:
+        raise StrategyError("planner must be one of: " + ", ".join(PLANNERS) + ".")
+    if planner == OPTIMAL:
+        return _parse_optimal(raw)
+    _unknown_options(raw, STRATEGY_OPTIONS, TIMETABLE)
 
     charge_hours = _hours("charge_hours", raw.get("charge_hours", DEFAULT_CHARGE_HOURS))
     discharge_hours = _hours(

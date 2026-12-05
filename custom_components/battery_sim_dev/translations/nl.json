@@ -281,11 +281,19 @@
         },
         "strategy": {
           "name": "Strategie",
-          "description": "Regels voor de aansturing van de weergave. Laat leeg om steeds in de standaardmodus te draaien. Opties: charge_hours (lokale uren om geforceerd te laden), discharge_hours (lokale uren om geforceerd te ontladen), discharge_min_soc (procent, alleen ontladen erboven), export_above_p (ontladen forceren als de exportprijs minstens zoveel pence is) en default_mode (default_mode, discharge_only, charge_only of pause_battery). Een lege strategie gebruikt het schema van Cosy Octopus."
+          "description": "Regels voor de aansturing van de weergave. Laat leeg om steeds in de standaardmodus te draaien. Opties: charge_hours (lokale uren om geforceerd te laden), discharge_hours (lokale uren om geforceerd te ontladen), discharge_min_soc (procent, alleen ontladen erboven), export_above_p (ontladen forceren als de exportprijs minstens zoveel pence is) en default_mode (default_mode, discharge_only, charge_only of pause_battery). Een lege strategie gebruikt het schema van Cosy Octopus. Zet planner op optimal voor de best mogelijke aansturing achteraf (alle prijzen en het werkelijke verbruik zijn vooraf bekend), met de opties min_soc (ondergrens in procent), cycle_cost_p (pence per ontladen kWh), end_value_p (pence per kWh voor de verandering in opgeslagen energie, standaard de gemiddelde afnameprijs) en soc_step_kwh (planningsresolutie, standaard 0,1)."
         },
         "trace": {
           "name": "Overzicht",
           "description": "Voegt per interval een regel toe aan het antwoord, met modus, laadtoestand, verplaatste energie, prijzen en geld voor dat interval. Handig om te zien waarom een run dat resultaat gaf. Houd de periode kort, want er komt een regel per interval bij."
+        },
+        "hourly_buckets": {
+          "name": "Uurintervallen",
+          "description": "Hoe uren worden weergegeven waarvoor alleen uurstatistieken bestaan: split (standaard) verdeelt de energie van elk uur gelijk over twee halve uren, zodat elk met zijn eigen halfuurtarief wordt geprijsd; keep geeft het hele uur weer tegen de gemiddelde prijs."
+        },
+        "five_minute_data": {
+          "name": "5-minutengegevens gebruiken",
+          "description": "Zet uit om de 5-minutenstatistieken te negeren en overal uurwaarden te gebruiken. Door beide runs over een recente periode te vergelijken, zie je hoeveel uurgegevens het resultaat veranderen."
         }
       }
     }

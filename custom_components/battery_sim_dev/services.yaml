@@ -163,3 +163,20 @@ simulate_history:
       default: false
       selector:
         boolean:
+    hourly_buckets:
+      name: battery_sim.simulate_history.fields.hourly_buckets.name
+      description: battery_sim.simulate_history.fields.hourly_buckets.description
+      required: false
+      default: split
+      selector:
+        select:
+          options:
+            - split
+            - keep
+    five_minute_data:
+      name: battery_sim.simulate_history.fields.five_minute_data.name
+      description: battery_sim.simulate_history.fields.five_minute_data.description
+      required: false
+      default: true
+      selector:
+        boolean:

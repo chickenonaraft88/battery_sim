@@ -1081,9 +1081,31 @@ class TestSimulateHistoryStrategy:
 
         assert response["success"] is True
         assert response["strategy"]["charge_hours"] == [0]
-        assert response["by_mode"]["force_charge"]["buckets"] == 1
+        # The service splits the hour into two half-hours by default.
+        assert response["hourly_buckets"] == "split"
+        assert response["by_mode"]["force_charge"]["buckets"] == 2
         # The live battery's mode is not touched by the replay.
         assert handle._battery_mode == live_mode
+
+    async def test_service_can_keep_hourly_buckets_whole(
+        self, hass, london, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0, 3.0], [0.0, 0.0]))
+
+        response = await self._call(
+            hass,
+            entry,
+            strategy={"planner": "optimal"},
+            hourly_buckets="keep",
+            five_minute_data=False,
+        )
+
+        assert response["success"] is True
+        assert response["hourly_buckets"] == "keep"
+        assert response["five_minute_data"] is False
+        assert response["strategy"]["planner"] == "optimal"
+        assert sum(m["buckets"] for m in response["by_mode"].values()) == 2
 
     async def test_empty_strategy_means_the_default_timetable(
         self, hass, london, setup_battery, monkeypatch

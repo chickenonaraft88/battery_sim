@@ -95,6 +95,8 @@ from .const import (
 from .octopus import TARIFF_CODE_PATTERN
 from .strategy import StrategyError, parse_strategy
 from .replay import (
+    HOURLY_BUCKET_CHOICES,
+    HOURLY_SPLIT,
     ReplayError,
     apply_overrides,
     async_replay,
@@ -337,6 +339,8 @@ async def async_setup_entry(hass, entry) -> bool:
                 call.data.get("export_tariff_code"),
                 strategy=strategy,
                 trace=call.data.get("trace", False),
+                hourly_buckets=call.data.get("hourly_buckets", HOURLY_SPLIT),
+                five_minute_data=call.data.get("five_minute_data", True),
             )
         except (ReplayError, StrategyError) as err:
             return {"success": False, "error": str(err)}
@@ -402,6 +406,8 @@ async def async_setup_entry(hass, entry) -> bool:
                 vol.Optional("overrides"): dict,
                 vol.Optional("strategy"): dict,
                 vol.Optional("trace"): cv.boolean,
+                vol.Optional("hourly_buckets"): vol.In(HOURLY_BUCKET_CHOICES),
+                vol.Optional("five_minute_data"): cv.boolean,
                 vol.Optional("import_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
                 vol.Optional("export_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
             }),
