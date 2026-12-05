@@ -32,6 +32,7 @@ from custom_components.battery_sim_dev.strategy import (
     OptimalStrategy,
     StrategyError,
     parse_strategy,
+    leftover_value,
 )
 
 from .common import (
@@ -254,7 +255,6 @@ class TestParseOptimal:
         assert isinstance(strategy, OptimalStrategy)
         assert strategy.min_soc is None
         assert strategy.cycle_cost_p == 0
-        assert strategy.end_value_p is None
         assert strategy.soc_step_kwh == 0.1
 
     def test_options_are_applied(self):
@@ -263,14 +263,12 @@ class TestParseOptimal:
                 "planner": "optimal",
                 "min_soc": "20",
                 "cycle_cost_p": 4,
-                "end_value_p": 12.5,
                 "soc_step_kwh": 0.25,
             }
         )
 
         assert strategy.min_soc == 20.0
         assert strategy.cycle_cost_p == 4.0
-        assert strategy.end_value_p == 12.5
         assert strategy.soc_step_kwh == 0.25
 
     def test_timetable_options_are_rejected(self):
@@ -298,7 +296,7 @@ class TestParseOptimal:
             ({"planner": "optimal", "min_soc": 101}, "percentage"),
             ({"planner": "optimal", "cycle_cost_p": -1}, "0 or more"),
             ({"planner": "optimal", "cycle_cost_p": "free"}, "must be a number"),
-            ({"planner": "optimal", "end_value_p": "x"}, "must be a number"),
+            ({"planner": "optimal", "end_value_p": 10}, "Unsupported"),
             ({"planner": "optimal", "soc_step_kwh": 0}, "0.01 to 5"),
         ],
     )
@@ -336,11 +334,15 @@ class TestReplayWithOptimalPlanner:
             hourly_buckets="split",
         )
 
-        assert result["strategy"]["planner"] == "optimal"
-        assert result["strategy"]["end_value_p"] == pytest.approx(0.30)
-        assert result["end_of_period"]["total_money_saved_with_stored_energy"] == (
-            pytest.approx(result["strategy"]["planned_total_with_end_value"], abs=1e-3)
-        )
+        strategy = result["strategy"]
+        assert strategy["planner"] == "optimal"
+        # Flat 0.30 import: using a kWh saves 0.30 * 0.9, less than the
+        # 0.30 / 0.8 it would cost to refill.
+        assert strategy["leftover_kwh_value_p"] == pytest.approx(0.30 * 0.9)
+        change = result["ending_charge_kwh"] - result["starting_charge_kwh"]
+        assert result["total_money_saved"] + change * strategy[
+            "leftover_kwh_value_p"
+        ] == pytest.approx(strategy["planned_total"], abs=1e-3)
         assert any("ceiling" in note for note in result["notes"])
 
     async def test_beats_or_matches_the_default_mode(self, hass, london, monkeypatch):
@@ -354,10 +356,14 @@ class TestReplayWithOptimalPlanner:
             starting_soc=10, strategy=parse_strategy({"planner": "optimal"}),
         )
 
-        assert (
-            optimal["end_of_period"]["total_money_saved_with_stored_energy"]
-            >= default["end_of_period"]["total_money_saved_with_stored_energy"] - 1e-6
-        )
+        # On the objective the planner maximises, nothing can beat it.
+        value = optimal["strategy"]["leftover_kwh_value_p"]
+
+        def objective(result):
+            change = result["ending_charge_kwh"] - result["starting_charge_kwh"]
+            return result["total_money_saved"] + change * value
+
+        assert objective(optimal) >= objective(default) - 1e-3
 
     async def test_min_soc_is_a_hard_floor(self, hass, london, monkeypatch):
         result = await run(
@@ -366,9 +372,7 @@ class TestReplayWithOptimalPlanner:
             monkeypatch,
             hourly=hourly_rows([5.0] * 4, [0.0] * 4),
             starting_soc=80,
-            strategy=parse_strategy(
-                {"planner": "optimal", "min_soc": 50, "end_value_p": 0}
-            ),
+            strategy=parse_strategy({"planner": "optimal", "min_soc": 50}),
         )
 
         assert result["ending_soc_percent"] == 50
@@ -418,27 +422,80 @@ class TestReplayWithOptimalPlanner:
         assert row["stored_kwh_value_p"] == "-"
 
 
+class TestLeftoverValue:
+    def test_refill_cost_when_cheaper_than_using_it(self):
+        value = leftover_value(
+            model(charge_curve=((0.0, 0.8), (4.0, 0.9)), discharge_curve=((0.0, 0.9),)),
+            inputs([28.8, np.nan, 14.13], [0, 0, 0]),
+        )
+
+        assert value == pytest.approx(14.13 / 0.9)
+
+    def test_use_value_when_refilling_costs_more(self):
+        value = leftover_value(
+            model(charge_curve=((0.0, 0.8),), discharge_curve=((0.0, 0.9),)),
+            inputs([30, 30], [0, 0]),
+        )
+
+        assert value == pytest.approx(30 * 0.9)
+
+    def test_zero_without_import_prices(self):
+        assert leftover_value(model(), inputs([np.nan], [5])) == 0.0
+
+
 class TestEndOfPeriod:
-    async def test_values_the_change_in_stored_energy(
+    async def test_leftover_energy_counts_at_its_book_value(
+        self, hass, london, monkeypatch
+    ):
+        # Store 2 kWh of surplus (giving up 0.10 export each), then use none.
+        result = await run(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [2.0]),
+            starting_soc=0,
+        )
+
+        end = result["end_of_period"]
+        assert result["total_money_saved"] == pytest.approx(-0.20)
+        assert end["stored_energy_change_kwh"] == pytest.approx(1.6)
+        assert end["stored_energy_book_value"] == pytest.approx(0.20)
+        assert end["average_cost_per_kwh"] == pytest.approx(0.20 / 1.6)
+        # Unused energy neither earns nor costs anything.
+        assert end["total_money_saved_with_stored_energy"] == pytest.approx(0.0)
+
+    async def test_total_is_the_profit_on_energy_used(
+        self, hass, london, monkeypatch
+    ):
+        # Store 2 kWh of surplus, then cover 0.72 kWh of imports at 0.30.
+        result = await run(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 0.72], [2.0, 0.0]),
+            starting_soc=0,
+        )
+
+        # 0.8 kWh of the 1.6 stored was used (0.72 delivered at 90%): it cost
+        # half of the 0.20 given up, and saved 0.72 * 0.30.
+        assert result["end_of_period"][
+            "total_money_saved_with_stored_energy"
+        ] == pytest.approx(0.72 * 0.30 - 0.10)
+
+    async def test_starting_above_the_minimum_is_noted(
         self, hass, london, monkeypatch
     ):
         result = await run(
             hass,
             config_with_fixed_tariffs(),
             monkeypatch,
-            hourly=hourly_rows([0.0], [2.0]),
-            starting_soc=10,
+            hourly=hourly_rows([0.0], [0.0]),
+            starting_soc=50,
         )
 
-        end = result["end_of_period"]
-        change = result["ending_charge_kwh"] - result["starting_charge_kwh"]
-        assert end["stored_energy_change_kwh"] == pytest.approx(change, abs=1e-4)
-        assert end["value_per_kwh"] == pytest.approx(0.30)
-        assert end["total_money_saved_with_stored_energy"] == pytest.approx(
-            result["total_money_saved"] + change * 0.30, abs=1e-4
-        )
+        assert any("no recorded cost" in note for note in result["notes"])
 
-    async def test_left_out_without_an_import_tariff(self, hass, monkeypatch):
+    async def test_left_out_without_a_tariff(self, hass, monkeypatch):
         result = await run(
             hass, base_config(), monkeypatch, hourly=hourly_rows([0.0], [2.0])
         )

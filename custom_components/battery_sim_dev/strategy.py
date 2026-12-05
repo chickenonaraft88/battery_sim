@@ -36,7 +36,7 @@ from .const import (
     OVERRIDE_CHARGING,
     PAUSE_BATTERY,
 )
-from .planner import BatteryModel, Plan, PlanInputs, PlannerError
+from .planner import BatteryModel, Plan, PlanInputs, PlannerError, efficiency
 
 TIMETABLE = "timetable"
 OPTIMAL = "optimal"
@@ -60,7 +60,6 @@ STRATEGY_OPTIONS = (
 OPTIMAL_OPTIONS = (
     "min_soc",
     "cycle_cost_p",
-    "end_value_p",
     "soc_step_kwh",
 )
 DEFAULT_SOC_STEP_KWH = 0.1
@@ -166,31 +165,30 @@ class OptimalStrategy:
         self,
         min_soc: float | None,
         cycle_cost_p: float,
-        end_value_p: float | None,
         soc_step_kwh: float,
     ) -> None:
         self.min_soc = min_soc
         self.cycle_cost_p = cycle_cost_p
-        self.end_value_p = end_value_p
         self.soc_step_kwh = soc_step_kwh
         self.plan: Plan | None = None
-        self.resolved_end_value_p: float | None = None
+        self.leftover_value_p: float | None = None
 
     def prepare(self, battery, inputs: PlanInputs, start_charge_kwh: float) -> None:
         """Solve the whole replay window. CPU bound: run it in an executor."""
         if self.min_soc is not None:
             # A hard floor: the replayed battery itself will not go below it.
             battery._minimum_soc = max(float(battery._minimum_soc), self.min_soc)
-        end_value = self.end_value_p
-        if end_value is None:
-            end_value = average_price(inputs.import_price, inputs.seconds)
-        self.resolved_end_value_p = end_value
+        model = BatteryModel.from_battery(battery)
+        # Energy left at the end needs a value, only so the plan neither dumps
+        # it nor tops up for nothing in the last hours. The reported result
+        # values it at its book cost instead.
+        self.leftover_value_p = leftover_value(model, inputs)
         try:
             self.plan = Plan(
-                BatteryModel.from_battery(battery),
+                model,
                 inputs,
                 start_charge_kwh,
-                end_value,
+                self.leftover_value_p,
                 self.cycle_cost_p,
                 self.soc_step_kwh,
             )
@@ -216,26 +214,33 @@ class OptimalStrategy:
             "planner": OPTIMAL,
             "min_soc": self.min_soc,
             "cycle_cost_p": self.cycle_cost_p,
-            "end_value_p": (
-                None
-                if self.resolved_end_value_p is None
-                else round(self.resolved_end_value_p, 4)
-            ),
             "soc_step_kwh": self.soc_step_kwh,
         }
         if self.plan is not None:
-            described["planned_total_with_end_value"] = round(
-                self.plan.planned_value, 4
-            )
+            described["leftover_kwh_value_p"] = round(self.leftover_value_p, 4)
+            described["planned_total"] = round(self.plan.planned_value, 4)
         return described
 
 
-def average_price(prices: np.ndarray, seconds: np.ndarray) -> float:
-    """Time-weighted average of the known prices, or 0 when none are known."""
-    known = ~np.isnan(prices)
+def leftover_value(model: BatteryModel, inputs: PlanInputs) -> float:
+    """Planning value of one stored kWh at the end of the replay.
+
+    The lesser of what it would cost to put back (the cheapest import price
+    over the charge efficiency) and what it saves when used (the average
+    import price times the discharge efficiency). Stored energy is never worth
+    more than either. 0 when no import price is known.
+    """
+    known = ~np.isnan(inputs.import_price)
     if not known.any():
         return 0.0
-    return float(np.average(prices[known], weights=seconds[known]))
+    prices = inputs.import_price[known]
+    charge_efficiency = float(efficiency(model.charge_curve, model.max_charge_kw))
+    discharge_efficiency = float(
+        efficiency(model.discharge_curve, model.max_discharge_kw)
+    )
+    refill = float(prices.min()) / max(charge_efficiency, 0.000001)
+    use = float(np.average(prices, weights=inputs.seconds[known])) * discharge_efficiency
+    return max(min(refill, use), 0.0)
 
 
 def _unknown_options(raw: Mapping[str, Any], supported: tuple[str, ...], planner: str):
@@ -265,15 +270,11 @@ def _parse_optimal(raw: Mapping[str, Any]) -> OptimalStrategy:
     if cycle_cost_p < 0:
         raise StrategyError("cycle_cost_p must be 0 or more.")
 
-    end_value_p = raw.get("end_value_p")
-    if end_value_p is not None:
-        end_value_p = _number("end_value_p", end_value_p)
-
     soc_step_kwh = _number("soc_step_kwh", raw.get("soc_step_kwh", DEFAULT_SOC_STEP_KWH))
     if not 0.01 <= soc_step_kwh <= 5:
         raise StrategyError("soc_step_kwh must be from 0.01 to 5.")
 
-    return OptimalStrategy(min_soc, cycle_cost_p, end_value_p, soc_step_kwh)
+    return OptimalStrategy(min_soc, cycle_cost_p, soc_step_kwh)
 
 
 def parse_strategy(raw: Mapping[str, Any] | None) -> Strategy | OptimalStrategy:

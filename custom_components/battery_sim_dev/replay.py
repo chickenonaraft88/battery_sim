@@ -25,6 +25,7 @@ from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    ATTR_AVERAGE_ENERGY_VALUE,
     ATTR_ENERGY_BATTERY_IN,
     ATTR_ENERGY_BATTERY_OUT,
     ATTR_ENERGY_SAVED,
@@ -53,7 +54,7 @@ from .const import (
 from .helpers import parse_efficiency_curve
 from .octopus import OctopusError, RatePeriod, async_fetch_unit_rates
 from .planner import PlanInputs
-from .strategy import OptimalStrategy, Strategy, average_price
+from .strategy import OptimalStrategy, Strategy
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -794,24 +795,29 @@ async def async_replay(
             "and were treated as zero for that sensor."
         )
 
-    # Energy left in (or taken from) the battery is worth something: value the
-    # change at the end-of-period price, so short runs that end fuller or
-    # emptier than they started are comparable.
-    if isinstance(strategy, OptimalStrategy):
-        end_value_p = strategy.resolved_end_value_p
-    else:
-        end_value_p = average_price(inputs.import_price, inputs.seconds)
-    stored_change = float(battery._charge_state) - starting_charge_state
+    # Energy still in the battery at the end is counted at its book value: what
+    # was paid for it (or the export given up to store it). Its cost then
+    # cancels out, so the total is the profit on the energy actually used, and
+    # runs that end fuller or emptier are comparable.
     end_of_period = None
-    if has_import_tariff:
+    if has_tariff:
+        book_value = float(battery._stored_energy_value)
         end_of_period = {
-            "stored_energy_change_kwh": round(stored_change, 4),
-            "value_per_kwh": round(end_value_p, 4),
-            "stored_energy_value": round(stored_change * end_value_p, 4),
+            "stored_energy_change_kwh": round(
+                float(battery._charge_state) - starting_charge_state, 4
+            ),
+            "stored_energy_book_value": round(book_value, 4),
+            "average_cost_per_kwh": round(sensors[ATTR_AVERAGE_ENERGY_VALUE], 4),
             "total_money_saved_with_stored_energy": round(
-                sensors[ATTR_MONEY_SAVED] + stored_change * end_value_p, 4
+                sensors[ATTR_MONEY_SAVED] + book_value, 4
             ),
         }
+        if starting_charge_state > battery._minimum_user_selectable_energy() + 1e-6:
+            notes.append(
+                "The battery started above its minimum charge. That starting energy "
+                "has no recorded cost, so whatever of it is left at the end adds "
+                "nothing to total_money_saved_with_stored_energy."
+            )
 
     result = {
         "success": True,

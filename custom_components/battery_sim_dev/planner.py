@@ -109,7 +109,7 @@ class PlanInputs:
     export_price: np.ndarray
 
 
-def _efficiency(curve: tuple[tuple[float, float], ...], power_kw):
+def efficiency(curve: tuple[tuple[float, float], ...], power_kw):
     """Vectorised ``interpolate_efficiency``."""
     powers = [point[0] for point in curve]
     values = [point[1] for point in curve]
@@ -124,19 +124,17 @@ def _clip(requested, limit, curve, interval_hours, charging: bool):
     """
     amount = np.array(np.broadcast_to(requested, limit.shape), dtype=float)
     for _ in range(CLIP_ITERATIONS):
-        efficiency = _efficiency(curve, amount / interval_hours)
+        current = efficiency(curve, amount / interval_hours)
         if charging:
-            clipped = np.minimum(amount, limit / np.maximum(efficiency, CLIP_TOLERANCE))
+            clipped = np.minimum(amount, limit / np.maximum(current, CLIP_TOLERANCE))
         else:
-            clipped = np.minimum(amount, limit * efficiency)
+            clipped = np.minimum(amount, limit * current)
         if np.all(np.abs(clipped - amount) < CLIP_TOLERANCE):
             break
         amount = clipped
     amount = np.maximum(amount, 0.0)
-    efficiency = _efficiency(
-        curve, np.where(amount > 0, amount / interval_hours, 0.0)
-    )
-    return amount, np.maximum(efficiency, CLIP_TOLERANCE)
+    final = efficiency(curve, np.where(amount > 0, amount / interval_hours, 0.0))
+    return amount, np.maximum(final, CLIP_TOLERANCE)
 
 
 class Plan:
@@ -244,7 +242,7 @@ class Plan:
 
     @property
     def planned_value(self) -> float:
-        """Money the plan expects, including the end-of-period value."""
+        """Money the plan expects, with leftover energy at its planning value."""
         return float(np.interp(self.start_charge_kwh, self.grid, self.values[0]))
 
     def choose(self, index: int, charge_kwh: float) -> str:
