@@ -26,6 +26,7 @@ from custom_components.battery_sim_dev.replay import (
     apply_overrides,
     async_replay,
     build_buckets,
+    drop_glitches,
 )
 
 from .common import (
@@ -1220,3 +1221,177 @@ class TestReplayByMonth:
         )
 
         assert set(result["by_month"]["2024-01"]) == {"energy_in_kwh", "energy_out_kwh"}
+
+
+class TestGlitches:
+    def test_readings_above_the_limit_are_zeroed(self):
+        buckets = build_buckets(IDS, hourly_rows([3816.0, 2.0], [0.5, 3487.0]), {})
+
+        glitches = drop_glitches(buckets, 25.0)
+
+        assert [(g.start, g.statistic_id, g.kwh) for g in glitches] == [
+            (START_TS, IMPORT_SENSOR_ID, 3816.0),
+            (START_TS + HOUR, EXPORT_SENSOR_ID, 3487.0),
+        ]
+        assert buckets[0].values == {IMPORT_SENSOR_ID: 0.0, EXPORT_SENSOR_ID: 0.5}
+        assert buckets[1].values == {IMPORT_SENSOR_ID: 2.0, EXPORT_SENSOR_ID: 0.0}
+
+    def test_the_limit_is_a_rate_so_short_buckets_allow_less(self):
+        # 2.5 kWh in five minutes is 30 kW; 2.5 kWh in an hour is fine.
+        five = build_buckets(IDS, {}, five_rows(0, 2.5, 0.0))
+        hourly = build_buckets(IDS, hourly_rows([2.5], [0.0]), {})
+
+        assert len(drop_glitches(five, 25.0)) == 12
+        assert drop_glitches(hourly, 25.0) == []
+
+    def test_zero_turns_the_check_off(self):
+        buckets = build_buckets(IDS, hourly_rows([3816.0], [0.0]), {})
+
+        assert drop_glitches(buckets, 0) == []
+        assert buckets[0].values[IMPORT_SENSOR_ID] == 3816.0
+
+    async def test_glitches_are_left_out_of_the_totals_and_noted(
+        self, hass, london, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([1.0, 3816.0], [0.0, 0.0]),
+        )
+
+        assert result["real_grid_import_kwh"] == pytest.approx(1.0)
+        assert result["glitches_dropped"] == 1
+        assert result["max_grid_kw"] == 25.0
+        (note,) = [n for n in result["notes"] if "glitch" in n]
+        assert "2024-01-01 01:00" in note
+        assert "3816.00 kWh" in note
+
+    async def test_a_higher_limit_keeps_the_reading(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([30.0], [0.0]),
+            max_grid_kw=50,
+        )
+
+        assert result["real_grid_import_kwh"] == pytest.approx(30.0)
+        assert result["glitches_dropped"] == 0
+        assert not any("glitch" in note for note in result["notes"])
+
+
+class TestWear:
+    async def test_no_wear_is_reported_by_default(self, hass, london, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+        )
+
+        assert result["wear"] is None
+        assert "total_money_saved_after_wear" not in result["by_month"]["2024-01"]
+
+    async def test_wear_is_charged_per_kwh_out(self, hass, london, monkeypatch):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            starting_soc=50,
+            wear_cost_p=0.05,
+        )
+
+        wear = result["wear"]
+        out = result["battery_energy_out_kwh"]
+        assert wear["wear_cost_p"] == 0.05
+        assert wear["wear_cost"] == pytest.approx(0.05 * out)
+        assert wear["total_money_saved_after_wear"] == pytest.approx(
+            result["total_money_saved"] - 0.05 * out
+        )
+        assert wear["total_money_saved_with_stored_energy_after_wear"] == (
+            pytest.approx(
+                result["end_of_period"]["total_money_saved_with_stored_energy"]
+                - 0.05 * out
+            )
+        )
+        month = result["by_month"]["2024-01"]
+        assert month["total_money_saved_after_wear"] == pytest.approx(
+            wear["total_money_saved_after_wear"]
+        )
+
+    async def test_optimal_planner_cycle_cost_is_the_default(
+        self, hass, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            strategy=parse_strategy({"planner": "optimal", "cycle_cost_p": 0.02}),
+        )
+
+        assert result["wear"]["wear_cost_p"] == 0.02
+
+    async def test_an_explicit_wear_cost_overrides_the_planner(
+        self, hass, monkeypatch
+    ):
+        result = await replay(
+            hass,
+            config_with_fixed_tariffs(),
+            monkeypatch,
+            hourly=hourly_rows([0.0, 1.0], [2.0, 0.0]),
+            strategy=parse_strategy({"planner": "optimal", "cycle_cost_p": 0.02}),
+            wear_cost_p=0,
+        )
+
+        assert result["wear"]["wear_cost_p"] == 0
+        assert result["wear"]["wear_cost"] == 0
+
+    async def test_no_wear_without_a_tariff(self, hass, monkeypatch):
+        result = await replay(
+            hass,
+            base_config(),
+            monkeypatch,
+            hourly=hourly_rows([0.0], [1.0]),
+            wear_cost_p=4,
+        )
+
+        assert result["wear"] is None
+
+
+class TestSimulateHistoryWearAndGlitches:
+    _device_id = staticmethod(TestSimulateHistoryStrategy._device_id)
+    _call = TestSimulateHistoryStrategy._call
+
+    async def test_service_passes_the_options_through(
+        self, hass, london, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery(config_with_fixed_tariffs())
+        patch_fetch(monkeypatch, hourly_rows([0.0, 30.0], [2.0, 0.0]))
+
+        response = await self._call(hass, entry, max_grid_kw=20, wear_cost_p=0.04)
+
+        assert response["success"] is True
+        assert response["max_grid_kw"] == 20
+        assert response["glitches_dropped"] == 1
+        assert response["wear"]["wear_cost_p"] == 0.04
+
+    async def test_service_defaults_the_glitch_limit(
+        self, hass, setup_battery, monkeypatch
+    ):
+        entry, _handle = await setup_battery()
+        patch_fetch(monkeypatch, hourly_rows([0.0], [0.0]))
+
+        response = await self._call(hass, entry)
+
+        assert response["max_grid_kw"] == 25.0
+        assert response["wear"] is None
+
+    async def test_negative_options_are_rejected(self, hass, setup_battery):
+        entry, _handle = await setup_battery()
+
+        for field in ("max_grid_kw", "wear_cost_p"):
+            with pytest.raises(vol.Invalid):
+                await self._call(hass, entry, **{field: -1})

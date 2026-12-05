@@ -180,3 +180,26 @@ simulate_history:
       default: true
       selector:
         boolean:
+    max_grid_kw:
+      name: battery_sim.simulate_history.fields.max_grid_kw.name
+      description: battery_sim.simulate_history.fields.max_grid_kw.description
+      required: false
+      default: 25
+      selector:
+        number:
+          min: 0
+          max: 1000
+          step: 0.1
+          unit_of_measurement: kW
+          mode: box
+    wear_cost_p:
+      name: battery_sim.simulate_history.fields.wear_cost_p.name
+      description: battery_sim.simulate_history.fields.wear_cost_p.description
+      required: false
+      example: 6
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 0.1
+          mode: box

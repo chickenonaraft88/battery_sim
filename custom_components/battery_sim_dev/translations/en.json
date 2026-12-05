@@ -294,6 +294,14 @@
         "five_minute_data": {
           "name": "Use 5-minute data",
           "description": "Turn off to ignore the 5-minute statistics and use hourly ones throughout. Comparing the two runs over a recent period shows how much hourly data changes the result."
+        },
+        "max_grid_kw": {
+          "name": "Maximum grid power",
+          "description": "Readings averaging more than this many kW are treated as meter glitches, such as a counter reset, and counted as 0. Default 25, above any single-phase domestic supply. Set 0 to keep every reading."
+        },
+        "wear_cost_p": {
+          "name": "Wear cost",
+          "description": "Pence (or your currency's minor unit) per kWh taken out of the battery, to report a wear cost and the totals after it. Defaults to the optimal planner's cycle_cost_p; otherwise no wear is reported."
         }
       }
     }

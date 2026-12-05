@@ -294,6 +294,14 @@
         "five_minute_data": {
           "name": "5-Minuten-Daten verwenden",
           "description": "Ausschalten, um die 5-Minuten-Statistiken zu ignorieren und durchgehend Stundenwerte zu verwenden. Ein Vergleich beider Läufe über einen kürzlichen Zeitraum zeigt, wie stark Stundendaten das Ergebnis verändern."
+        },
+        "max_grid_kw": {
+          "name": "Maximale Netzleistung",
+          "description": "Werte mit durchschnittlich mehr als so vielen kW gelten als Zählerfehler, etwa ein zurückgesetzter Zähler, und werden als 0 gezählt. Standard 25, mehr als jeder einphasige Hausanschluss. 0 behält alle Werte."
+        },
+        "wear_cost_p": {
+          "name": "Verschleißkosten",
+          "description": "Cent (bzw. die kleinste Einheit Ihrer Währung) pro kWh, die der Batterie entnommen wird, um Verschleißkosten und die Summen danach anzugeben. Standard ist cycle_cost_p des optimalen Planers; sonst wird kein Verschleiß angegeben."
         }
       }
     }

@@ -69,6 +69,11 @@ HOURLY_KEEP = "keep"
 HOURLY_BUCKET_CHOICES = (HOURLY_SPLIT, HOURLY_KEEP)
 # Give the event loop a chance to run every this many simulated buckets.
 YIELD_EVERY = 500
+# Readings faster than this are treated as meter glitches (such as a counter
+# reset) and dropped. 25 kW is above any single-phase domestic supply.
+DEFAULT_MAX_GRID_KW = 25.0
+# How many dropped readings to name in the note.
+GLITCHES_LISTED = 5
 
 
 class ReplayError(Exception):
@@ -235,6 +240,35 @@ def build_buckets(
         else:
             buckets.append(_make(hour_start, HOUR_SECONDS, hourly_index[hour_start]))
     return buckets
+
+
+@dataclass(frozen=True)
+class Glitch:
+    """A reading dropped because it was faster than the supply could carry."""
+
+    start: float
+    statistic_id: str
+    kwh: float
+    kw: float
+
+
+def drop_glitches(buckets: list[Bucket], max_kw: float) -> list[Glitch]:
+    """Zero every reading whose average power is above ``max_kw``, in place.
+
+    A meter that resets or misreads can record thousands of kWh in one bucket.
+    Left in, such a reading swamps the energy totals and any plan built on
+    them. ``max_kw`` of 0 turns the check off.
+    """
+    glitches: list[Glitch] = []
+    if max_kw <= 0:
+        return glitches
+    for bucket in buckets:
+        hours = bucket.seconds / HOUR_SECONDS
+        for statistic_id, value in bucket.values.items():
+            if value > max_kw * hours:
+                glitches.append(Glitch(bucket.start, statistic_id, value, value / hours))
+                bucket.values[statistic_id] = 0.0
+    return glitches
 
 
 def split_hourly_buckets(buckets: list[Bucket]) -> list[Bucket]:
@@ -491,6 +525,8 @@ async def async_replay(
     trace: bool = False,
     hourly_buckets: str = HOURLY_KEEP,
     five_minute_data: bool = True,
+    max_grid_kw: float = DEFAULT_MAX_GRID_KW,
+    wear_cost_p: float | None = None,
 ) -> dict[str, Any]:
     """Run historical statistics through ``battery`` and return the totals.
 
@@ -498,6 +534,10 @@ async def async_replay(
     ``hourly_buckets`` is ``split`` or ``keep`` (see ``split_hourly_buckets``).
     With ``five_minute_data`` off, only hourly statistics are used, which shows
     how much hourly data changes a result.
+    Readings averaging more than ``max_grid_kw`` are dropped as glitches (0
+    keeps everything). ``wear_cost_p`` (pence per kWh taken out of the battery)
+    adds a wear cost and the totals after it; it defaults to the optimal
+    planner's ``cycle_cost_p`` and is otherwise left out.
     """
     if hourly_buckets not in HOURLY_BUCKET_CHOICES:
         raise ReplayError(
@@ -544,6 +584,7 @@ async def async_replay(
         raise ReplayError("No statistics were found in the requested period.")
     five_minute_count = sum(1 for b in buckets if b.seconds == FIVE_MINUTE_SECONDS)
     hourly_count = len(buckets) - five_minute_count
+    glitches = drop_glitches(buckets, max_grid_kw)
     if hourly_buckets == HOURLY_SPLIT:
         buckets = split_hourly_buckets(buckets)
 
@@ -789,6 +830,23 @@ async def async_replay(
             f"{hourly_count} hourly bucket(s) were used. Hourly data hides "
             "short-term import/export swings, so savings are likely understated."
         )
+    if glitches:
+        listed = ", ".join(
+            f"{dt_util.as_local(dt_util.utc_from_timestamp(g.start)).strftime('%Y-%m-%d %H:%M')} "
+            f"{g.statistic_id} {g.kwh:.2f} kWh"
+            for g in glitches[:GLITCHES_LISTED]
+        )
+        more = (
+            f" and {len(glitches) - GLITCHES_LISTED} more"
+            if len(glitches) > GLITCHES_LISTED
+            else ""
+        )
+        notes.append(
+            f"{len(glitches)} reading(s) averaged more than {max_grid_kw:g} kW, "
+            f"which looks like a meter glitch, and were counted as 0: {listed}"
+            f"{more}. Raise max_grid_kw if the supply really is that large, or "
+            "set it to 0 to keep every reading."
+        )
     if bucket_gaps:
         notes.append(
             f"{bucket_gaps} bucket(s) had missing data for at least one sensor "
@@ -819,6 +877,26 @@ async def async_replay(
                 "nothing to total_money_saved_with_stored_energy."
             )
 
+    if wear_cost_p is None and isinstance(strategy, OptimalStrategy):
+        wear_cost_p = strategy.cycle_cost_p
+    wear = None
+    if wear_cost_p is not None and has_tariff:
+        wear_cost = wear_cost_p * sensors[ATTR_ENERGY_BATTERY_OUT]
+        wear = {
+            "wear_cost_p": wear_cost_p,
+            "wear_cost": round(wear_cost, 4),
+            "total_money_saved_after_wear": round(
+                sensors[ATTR_MONEY_SAVED] - wear_cost, 4
+            ),
+            "total_money_saved_with_stored_energy_after_wear": round(
+                end_of_period["total_money_saved_with_stored_energy"] - wear_cost, 4
+            ),
+        }
+        for totals in by_month.values():
+            totals["total_money_saved_after_wear"] = (
+                totals["total_money_saved"] - wear_cost_p * totals["energy_out_kwh"]
+            )
+
     result = {
         "success": True,
         "battery": battery.name,
@@ -831,6 +909,8 @@ async def async_replay(
         "buckets": {"5minute": five_minute_count, "hour": hourly_count},
         "hourly_buckets": hourly_buckets,
         "five_minute_data": five_minute_data,
+        "max_grid_kw": max_grid_kw,
+        "glitches_dropped": len(glitches),
         "starting_soc_percent": round(starting_soc, 2),
         "ending_soc_percent": battery.charge_percentage,
         "starting_charge_kwh": round(starting_charge_state, 4),
@@ -849,6 +929,7 @@ async def async_replay(
             round(sensors[ATTR_MONEY_SAVED_EXPORT], 4) if has_export_tariff else None
         ),
         "end_of_period": end_of_period,
+        "wear": wear,
         "strategy": strategy.describe() if strategy is not None else None,
         "by_mode": {
             mode: {

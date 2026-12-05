@@ -294,6 +294,14 @@
         "five_minute_data": {
           "name": "Använd 5-minutersdata",
           "description": "Stäng av för att ignorera 5-minutersstatistiken och använda timvärden genomgående. Genom att jämföra båda körningarna över en nyligen passerad period ser du hur mycket timdata ändrar resultatet."
+        },
+        "max_grid_kw": {
+          "name": "Maximal näteffekt",
+          "description": "Mätvärden med i genomsnitt mer än så många kW räknas som mätarfel, till exempel en räknare som nollställts, och räknas som 0. Standard 25, mer än någon enfasig hushållsanslutning. Sätt 0 för att behålla alla mätvärden."
+        },
+        "wear_cost_p": {
+          "name": "Slitagekostnad",
+          "description": "Öre (eller din valutas minsta enhet) per kWh som tas ut ur batteriet, för att visa en slitagekostnad och summorna efter den. Standard är den optimala planerarens cycle_cost_p; annars visas inget slitage."
         }
       }
     }

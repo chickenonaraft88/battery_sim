@@ -95,6 +95,7 @@ from .const import (
 from .octopus import TARIFF_CODE_PATTERN
 from .strategy import StrategyError, parse_strategy
 from .replay import (
+    DEFAULT_MAX_GRID_KW,
     HOURLY_BUCKET_CHOICES,
     HOURLY_SPLIT,
     ReplayError,
@@ -341,6 +342,8 @@ async def async_setup_entry(hass, entry) -> bool:
                 trace=call.data.get("trace", False),
                 hourly_buckets=call.data.get("hourly_buckets", HOURLY_SPLIT),
                 five_minute_data=call.data.get("five_minute_data", True),
+                max_grid_kw=call.data.get("max_grid_kw", DEFAULT_MAX_GRID_KW),
+                wear_cost_p=call.data.get("wear_cost_p"),
             )
         except (ReplayError, StrategyError) as err:
             return {"success": False, "error": str(err)}
@@ -408,6 +411,12 @@ async def async_setup_entry(hass, entry) -> bool:
                 vol.Optional("trace"): cv.boolean,
                 vol.Optional("hourly_buckets"): vol.In(HOURLY_BUCKET_CHOICES),
                 vol.Optional("five_minute_data"): cv.boolean,
+                vol.Optional("max_grid_kw"): vol.All(
+                    vol.Coerce(float), vol.Range(min=0)
+                ),
+                vol.Optional("wear_cost_p"): vol.All(
+                    vol.Coerce(float), vol.Range(min=0)
+                ),
                 vol.Optional("import_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
                 vol.Optional("export_tariff_code"): vol.Match(TARIFF_CODE_PATTERN),
             }),

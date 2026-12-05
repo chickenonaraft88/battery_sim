@@ -294,6 +294,14 @@
         "five_minute_data": {
           "name": "5-minutengegevens gebruiken",
           "description": "Zet uit om de 5-minutenstatistieken te negeren en overal uurwaarden te gebruiken. Door beide runs over een recente periode te vergelijken, zie je hoeveel uurgegevens het resultaat veranderen."
+        },
+        "max_grid_kw": {
+          "name": "Maximaal netvermogen",
+          "description": "Metingen met gemiddeld meer dan zoveel kW worden gezien als meterfouten, zoals een teller die terugspringt, en als 0 geteld. Standaard 25, meer dan elke eenfasige huisaansluiting. Zet op 0 om alle metingen te houden."
+        },
+        "wear_cost_p": {
+          "name": "Slijtagekosten",
+          "description": "Cent (of de kleinste eenheid van je valuta) per kWh die uit de batterij komt, om slijtagekosten en de totalen daarna te tonen. Standaard de cycle_cost_p van de optimale planner; anders wordt geen slijtage getoond."
         }
       }
     }
